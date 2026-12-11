@@ -16,6 +16,16 @@ exclude = ["/fuzz", "/.github"]
 name = "tlog_rs"
 path = "src/lib.rs"
 
+[[bin]]
+name = "tlog"
+path = "src/bin/tlog/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+# The `tlog` command-line tool.
+cli = ["dep:clap"]
+
 [dependencies]
 base64 = "0.23"
 crc32fast = "1.5"
@@ -23,6 +33,8 @@ ed25519-dalek = "3"
 getrandom = "0.4"
 sha2 = "0.11"
 thiserror = "2"
+
+clap = { version = "4.6", features = ["derive"], optional = true }
 
 [dev-dependencies]
 proptest = "1.12"
