@@ -27,6 +27,7 @@
 mod error;
 pub mod hash;
 mod log;
+pub mod note;
 pub mod proof;
 pub mod storage;
 pub mod tree;

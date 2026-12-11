@@ -1,7 +1,13 @@
+use std::io;
+
 /// Errors returned by this crate.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    /// An I/O error from the underlying storage.
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+
     /// A request referred to a leaf index or tree size that does not exist,
     /// or was otherwise out of range (for example `old > new`).
     #[error("out of range: {0}")]
