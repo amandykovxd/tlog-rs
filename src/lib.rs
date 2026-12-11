@@ -6,4 +6,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod error;
 pub mod hash;
+pub mod tree;
+
+pub use crate::error::{Error, Result};
