@@ -5,8 +5,7 @@
 //!   (Apache-2.0), which in turn come from the RFC 6962 reference
 //!   implementation used by Certificate Transparency.
 //! * The JSON probes under `tests/data/transparency-dev/` are copied from
-//!   `github.com/transparency-dev/merkle/testdata/inclusion` (see the README
-//!   there).
+//!   `github.com/transparency-dev/merkle/testdata` (see the README there).
 //!   Every probe is fed to our verifier, and for every "happy path" probe
 //!   whose tree is built from the reference leaves, our *generated* proof
 //!   must be byte-for-byte identical to the reference proof.
@@ -18,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use tlog_rs::hash::{Hash, leaf_hash};
-use tlog_rs::proof::verify_inclusion;
+use tlog_rs::proof::{verify_consistency, verify_inclusion};
 use tlog_rs::storage::MemoryStorage;
 use tlog_rs::{Log, tree};
 
@@ -133,6 +132,18 @@ struct InclusionProbe {
     want_err: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ConsistencyProbe {
+    size1: u64,
+    size2: u64,
+    root1: Option<String>,
+    root2: Option<String>,
+    proof: Option<Vec<String>>,
+    desc: String,
+    want_err: bool,
+}
+
 /// Go's encoding/json encodes []byte as standard base64 and nil as null.
 /// Values that are not exactly 32 bytes cannot be represented as a `Hash`;
 /// the reference verifier rejects them too, so they map to `None`.
@@ -200,6 +211,48 @@ fn inclusion_probes() {
 }
 
 #[test]
+fn consistency_probes() {
+    let all: Vec<(String, ConsistencyProbe)> = probes("consistency");
+    assert!(
+        all.len() > 50,
+        "only {} consistency probes found",
+        all.len()
+    );
+    let mut failures = Vec::new();
+    let mut unrepresentable = Vec::new();
+    for (path, p) in &all {
+        let res = match (b64_hash(&p.root1), b64_hash(&p.root2), b64_proof(&p.proof)) {
+            (Some(r1), Some(r2), Some(proof)) => {
+                verify_consistency(p.size1, p.size2, &r1, &r2, &proof)
+            }
+            _ if !p.want_err => {
+                // The Go API takes roots as []byte and, when size1 == size2,
+                // only compares them for equality, so it accepts non-32-byte
+                // "roots". Our API takes `Hash` (exactly 32 bytes) and cannot
+                // express this input at all.
+                unrepresentable.push(p.desc.clone());
+                continue;
+            }
+            _ => Err(tlog_rs::Error::Malformed("not a 32-byte hash".into())),
+        };
+        if res.is_err() != p.want_err {
+            failures.push(format!("{path} ({}): got {res:?}", p.desc));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "{} / {} failed:\n{}",
+        failures.len(),
+        all.len(),
+        failures.join("\n")
+    );
+    assert_eq!(
+        unrepresentable,
+        ["sizes are equal (one) and proof is empty"]
+    );
+}
+
+#[test]
 fn generated_proofs_match_reference_happy_paths() {
     let log = reference_log();
     let mut checked = 0;
@@ -214,8 +267,19 @@ fn generated_proofs_match_reference_happy_paths() {
         assert_eq!(Some(got.hashes), b64_proof(&p.proof), "{path}");
         checked += 1;
     }
+    for (path, p) in probes::<ConsistencyProbe>("consistency") {
+        if p.want_err || p.size2 > 8 || p.size1 == 0 {
+            continue;
+        }
+        if b64_hash(&p.root2) != Some(log.root_at(p.size2).unwrap()) {
+            continue;
+        }
+        let got = log.consistency_proof(p.size1, p.size2).unwrap();
+        assert_eq!(Some(got.hashes), b64_proof(&p.proof), "{path}");
+        checked += 1;
+    }
     assert!(
-        checked >= 5,
+        checked >= 8,
         "only {checked} happy-path probes were comparable"
     );
     eprintln!("compared {checked} generated proofs with reference proofs");
