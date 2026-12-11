@@ -1,0 +1,18 @@
+[package]
+name = "tlog-rs"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A single-node, append-only Merkle tree transparency log (RFC 6962 / RFC 9162 hashing) with signed checkpoints"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/amandykovxd/tlog-rs"
+readme = "README.md"
+keywords = ["transparency-log", "merkle-tree", "rfc6962", "checkpoint", "ed25519"]
+categories = ["cryptography", "data-structures", "command-line-utilities"]
+publish = false
+exclude = ["/fuzz", "/.github"]
+
+[lib]
+name = "tlog_rs"
+path = "src/lib.rs"
+
