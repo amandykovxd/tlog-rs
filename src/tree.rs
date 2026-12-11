@@ -1,4 +1,4 @@
-//! Tree arithmetic.
+//! Tree arithmetic and proof generation.
 //!
 //! # Stored-hash layout
 //!
@@ -12,8 +12,14 @@
 //! a plain append-only hash file.
 //!
 //! A tree of `n` leaves has `2n - popcount(n)` stored hashes.
+//!
+//! # Proofs
+//!
+//! Proofs are generated with the recursive definitions from RFC 6962
+//! section 2.1.1 (`PATH`), which RFC 9162 section 2.1.3 keeps unchanged. Every subtree hash the recursion
+//! needs is assembled from at most `log2(n)` stored hashes.
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::hash::{Hash, node_hash};
 
 /// Read access to stored hashes, addressed by [`stored_hash_index`].
@@ -69,6 +75,70 @@ where
     Ok(out)
 }
 
+/// Largest power of two strictly less than `n` (`n >= 2`).
+fn split_point(n: u64) -> u64 {
+    debug_assert!(n >= 2);
+    1 << (63 - (n - 1).leading_zeros())
+}
+
+/// `MTH(D[lo:hi])`: the RFC 6962 hash of the leaves in `[lo, hi)`.
+///
+/// The caller must ensure `hi` does not exceed the number of leaves whose
+/// hashes are present in `r`.
+pub fn subtree_hash<R: HashReader + ?Sized>(r: &R, lo: u64, hi: u64) -> Result<Hash> {
+    if lo >= hi {
+        return if lo == hi {
+            Ok(Hash::EMPTY)
+        } else {
+            Err(Error::OutOfRange(format!("subtree [{lo}, {hi})")))
+        };
+    }
+    let width = hi - lo;
+    if width.is_power_of_two() && lo.is_multiple_of(width) {
+        // A complete, aligned subtree is stored directly.
+        let level = width.trailing_zeros();
+        return r.stored_hash(stored_hash_index(level, lo >> level));
+    }
+    // Otherwise split exactly as MTH does: the left part is the largest
+    // power of two smaller than the width.
+    let k = split_point(width);
+    let left = subtree_hash(r, lo, lo + k)?;
+    let right = subtree_hash(r, lo + k, hi)?;
+    Ok(node_hash(&left, &right))
+}
+
+/// Root hash of the first `size` leaves.
+pub fn root_hash<R: HashReader + ?Sized>(r: &R, size: u64) -> Result<Hash> {
+    subtree_hash(r, 0, size)
+}
+
+/// RFC 6962 `PATH(index, D[0:size])`: the audit path for leaf `index` in
+/// the tree of the first `size` leaves, ordered from the leaf upwards.
+pub fn inclusion_path<R: HashReader + ?Sized>(r: &R, index: u64, size: u64) -> Result<Vec<Hash>> {
+    if index >= size {
+        return Err(Error::OutOfRange(format!(
+            "leaf index {index} is not below tree size {size}"
+        )));
+    }
+    // Walk the recursion top-down, collecting siblings, then reverse so the
+    // result is leaf-first as in the RFC.
+    let mut path = Vec::new();
+    let (mut lo, mut hi, mut m) = (0u64, size, index);
+    while hi - lo > 1 {
+        let k = split_point(hi - lo);
+        if m < k {
+            path.push(subtree_hash(r, lo + k, hi)?);
+            hi = lo + k;
+        } else {
+            path.push(subtree_hash(r, lo, lo + k)?);
+            lo += k;
+            m -= k;
+        }
+    }
+    path.reverse();
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -108,5 +178,16 @@ mod tests {
                 level += 1;
             }
         }
+    }
+
+    #[test]
+    fn split_point_values() {
+        assert_eq!(split_point(2), 1);
+        assert_eq!(split_point(3), 2);
+        assert_eq!(split_point(4), 2);
+        assert_eq!(split_point(5), 4);
+        assert_eq!(split_point(8), 4);
+        assert_eq!(split_point(9), 8);
+        assert_eq!(split_point(u64::MAX), 1 << 63);
     }
 }
