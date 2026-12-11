@@ -6,7 +6,7 @@ use proptest::prelude::*;
 use tlog_rs::Log;
 use tlog_rs::hash::{Hash, leaf_hash, node_hash};
 use tlog_rs::proof::{verify_consistency, verify_inclusion};
-use tlog_rs::storage::MemoryStorage;
+use tlog_rs::storage::{FileStorage, MemoryStorage};
 
 // --- Naive reference: literal RFC 6962 section 2.1 recursion over slices.
 
@@ -212,5 +212,39 @@ proptest! {
         }
         prop_assert_eq!(one.root().unwrap(), batched.root().unwrap());
         prop_assert_eq!(one.root().unwrap(), build(n).0.root().unwrap());
+        batched.verify_storage().unwrap();
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    /// The file backend agrees with the in-memory backend, including after
+    /// being closed and reopened.
+    #[test]
+    fn file_backend_matches_memory(sizes in prop::collection::vec(0usize..40, 1..6)) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut mem = Log::new(MemoryStorage::new());
+        let mut file = Log::new(FileStorage::create(dir.path().join("log")).unwrap());
+        let mut counter = 0;
+        for s in sizes {
+            let batch: Vec<Vec<u8>> = (0..s).map(|_| { counter += 1; format!("e{counter}").into_bytes() }).collect();
+            mem.append_batch(&batch).unwrap();
+            file.append_batch(&batch).unwrap();
+            // Reopen between batches.
+            drop(file);
+            file = Log::new(FileStorage::open(dir.path().join("log")).unwrap());
+            prop_assert!(file.storage().recovery().is_clean());
+            prop_assert_eq!(mem.root().unwrap(), file.root().unwrap());
+        }
+        let n = mem.size();
+        for i in 0..n {
+            prop_assert_eq!(mem.entry(i).unwrap(), file.entry(i).unwrap());
+            prop_assert_eq!(mem.inclusion_proof(i, n).unwrap(), file.inclusion_proof(i, n).unwrap());
+        }
+        for m in 1..=n {
+            prop_assert_eq!(mem.consistency_proof(m, n).unwrap(), file.consistency_proof(m, n).unwrap());
+        }
+        file.verify_storage().unwrap();
     }
 }

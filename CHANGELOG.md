@@ -22,3 +22,6 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - C2SP signed notes (Ed25519) and `tlog-checkpoint` checkpoints, tested
   against the Go `sumdb/note` vectors and a real `sum.golang.org`
   checkpoint.
+- Crash-safe file storage (`FileStorage`) with a `HEAD` commit record,
+  recovery from torn tail writes, an exclusive lock, and
+  `Log::verify_storage` for full integrity checks.
