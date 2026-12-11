@@ -25,3 +25,5 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Crash-safe file storage (`FileStorage`) with a `HEAD` commit record,
   recovery from torn tail writes, an exclusive lock, and
   `Log::verify_storage` for full integrity checks.
+- `tlog` command-line tool: `init`, `append`, `head`, `get`,
+  `prove-inclusion`, `prove-consistency`, `verify`, `check`.

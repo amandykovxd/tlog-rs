@@ -169,3 +169,60 @@ fn out_of_range_requests_fail_cleanly() {
         assert!(String::from_utf8_lossy(&o.stderr).contains("out of range"));
     }
 }
+
+/// Kills `tlog append` processes with SIGKILL at varying points and checks
+/// that every batch is applied completely or not at all.
+///
+/// This exercises process crashes only: the kernel still writes out the
+/// page cache afterwards, so it does not simulate power loss (see
+/// `tests/recovery.rs` for torn-write states built by hand).
+#[cfg(unix)]
+#[test]
+fn sigkill_during_append_is_all_or_nothing() {
+    use std::time::Duration;
+
+    const BATCH: usize = 2000;
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("log");
+    let d = s(&dir);
+    ok(&["init", d, "--origin", "o"], None);
+    let input: Vec<u8> = (0..BATCH)
+        .flat_map(|i| format!("line {i}\n").into_bytes())
+        .collect();
+
+    let (mut killed, mut completed) = (0, 0);
+    for round in 0..30u64 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tlog"))
+            .args(["append", d, "--lines"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(&input).unwrap();
+        // One append takes ~30 ms in a debug build on the author's machine;
+        // spread the kill points from "immediately" to "long after".
+        std::thread::sleep(Duration::from_millis(round * 3));
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+            killed += 1;
+        }
+        if child.wait().unwrap().success() {
+            completed += 1;
+        }
+
+        let out = ok(&["check", d], None);
+        let size: usize = out
+            .strip_prefix("ok: ")
+            .and_then(|r| r.split(' ').next())
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(size % BATCH, 0, "partial batch visible after kill: {out}");
+    }
+    eprintln!("{killed} of 30 appends were killed, {completed} completed");
+    assert!(
+        completed > 0,
+        "no append ever completed; the test proved nothing"
+    );
+}
