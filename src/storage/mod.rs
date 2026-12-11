@@ -4,8 +4,10 @@
 //! stored hashes (see [`crate::tree`] for their layout). It knows nothing
 //! about Merkle trees beyond that; [`crate::Log`] computes every hash.
 
+mod file;
 mod memory;
 
+pub use file::{FileStorage, Recovery};
 pub use memory::MemoryStorage;
 
 use crate::error::Result;

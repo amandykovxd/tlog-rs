@@ -1,9 +1,10 @@
 use std::ops::Range;
 
 use crate::MAX_ENTRY_SIZE;
+use crate::checkpoint::Checkpoint;
 use crate::error::{Error, Result};
-use crate::hash::{Hash, leaf_hash};
-use crate::proof::InclusionProof;
+use crate::hash::{Hash, leaf_hash, node_hash};
+use crate::proof::{ConsistencyProof, InclusionProof};
 use crate::storage::Storage;
 use crate::tree::{self, HashReader, new_stored_hashes, stored_hash_count, stored_hash_index};
 
@@ -139,6 +140,67 @@ impl<S: Storage> Log<S> {
             size,
             hashes: tree::inclusion_path(&self.storage, index, size)?,
         })
+    }
+
+    /// Consistency proof between the trees of the first `old` and `new`
+    /// entries.
+    pub fn consistency_proof(&self, old: u64, new: u64) -> Result<ConsistencyProof> {
+        self.check_size(new)?;
+        Ok(ConsistencyProof {
+            old,
+            new,
+            hashes: tree::consistency_path(&self.storage, old, new)?,
+        })
+    }
+
+    /// The current tree head as an unsigned checkpoint.
+    pub fn checkpoint(&self, origin: &str) -> Result<Checkpoint> {
+        Ok(Checkpoint {
+            origin: origin.to_owned(),
+            size: self.size(),
+            root: self.root()?,
+            extensions: Vec::new(),
+        })
+    }
+
+    /// Full integrity check: re-reads every entry, recomputes every stored
+    /// hash from scratch and compares it with what the backend holds.
+    /// Runs in O(n) time and O(log n) memory.
+    pub fn verify_storage(&self) -> Result<()> {
+        let size = self.size();
+        // Right frontier of complete subtrees, as (level, hash).
+        let mut stack: Vec<(u32, Hash)> = Vec::new();
+        let mut idx = 0u64;
+        for n in 0..size {
+            let leaf = leaf_hash(&self.storage.entry(n)?);
+            // Recompute this append's stored hashes from the frontier,
+            // without trusting any stored sibling.
+            let mut h = leaf;
+            let mut recomputed = vec![h];
+            let mut level = 0u32;
+            while let Some(&(l, left)) = stack.last() {
+                if l != level {
+                    break;
+                }
+                stack.pop();
+                h = node_hash(&left, &h);
+                recomputed.push(h);
+                level += 1;
+            }
+            stack.push((level, h));
+            for (k, want) in recomputed.iter().enumerate() {
+                let got = self.storage.stored_hash(idx + k as u64)?;
+                if &got != want {
+                    return Err(Error::Corrupt(format!(
+                        "stored hash {} (entry {n}) is wrong",
+                        idx + k as u64
+                    )));
+                }
+            }
+            idx += recomputed.len() as u64;
+        }
+        debug_assert_eq!(idx, stored_hash_count(size));
+        Ok(())
     }
 
     fn check_size(&self, size: u64) -> Result<()> {
