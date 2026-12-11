@@ -6,7 +6,8 @@
 //!   recursive definitions and verified with the RFC 9162 algorithms.
 //! * Tree heads are emitted as C2SP `tlog-checkpoint` bodies signed as
 //!   C2SP `signed-note`s with Ed25519.
-//! * Storage is pluggable; [`storage::MemoryStorage`] is provided.
+//! * Storage is pluggable: [`storage::MemoryStorage`] or the crash-safe
+//!   [`storage::FileStorage`].
 //!
 //! ```
 //! use tlog_rs::{Log, hash::leaf_hash, note::Signer, storage::MemoryStorage};

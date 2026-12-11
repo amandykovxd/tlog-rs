@@ -13,6 +13,15 @@ pub enum Error {
     #[error("out of range: {0}")]
     OutOfRange(String),
 
+    /// On-disk state is inconsistent in a way that cannot be explained by an
+    /// interrupted append. This is never repaired automatically.
+    #[error("storage corruption: {0}")]
+    Corrupt(String),
+
+    /// The log directory is locked by another process.
+    #[error("log is locked by another process: {0}")]
+    Locked(String),
+
     /// An entry larger than [`crate::MAX_ENTRY_SIZE`] was rejected.
     #[error("entry too large: {size} bytes (limit {limit})")]
     EntryTooLarge {
