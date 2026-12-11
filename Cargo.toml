@@ -16,3 +16,6 @@ exclude = ["/fuzz", "/.github"]
 name = "tlog_rs"
 path = "src/lib.rs"
 
+[dependencies]
+base64 = "0.23"
+sha2 = "0.11"
