@@ -16,3 +16,6 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   property tests against a naive RFC 6962 transcription.
 - CI: fmt, clippy, tests on Linux and macOS, MSRV (1.89), docs,
   cargo-deny.
+- Consistency proofs: generation (RFC 6962 `PROOF`) and verification
+  (RFC 9162 section 2.1.4.2), tested against the transparency-dev
+  consistency vectors and with property tests (tampering, forked history).

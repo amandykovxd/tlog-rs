@@ -5,7 +5,7 @@
 use proptest::prelude::*;
 use tlog_rs::Log;
 use tlog_rs::hash::{Hash, leaf_hash, node_hash};
-use tlog_rs::proof::verify_inclusion;
+use tlog_rs::proof::{verify_consistency, verify_inclusion};
 use tlog_rs::storage::MemoryStorage;
 
 // --- Naive reference: literal RFC 6962 section 2.1 recursion over slices.
@@ -41,6 +41,23 @@ fn path(m: usize, d: &[Hash]) -> Vec<Hash> {
         p
     } else {
         let mut p = path(m - k, &d[k..]);
+        p.push(mth(&d[..k]));
+        p
+    }
+}
+
+fn subproof(m: usize, d: &[Hash], b: bool) -> Vec<Hash> {
+    let n = d.len();
+    if m == n {
+        return if b { vec![] } else { vec![mth(d)] };
+    }
+    let k = k_of(n);
+    if m <= k {
+        let mut p = subproof(m, &d[..k], b);
+        p.push(mth(&d[k..]));
+        p
+    } else {
+        let mut p = subproof(m - k, &d[k..], false);
         p.push(mth(&d[..k]));
         p
     }
@@ -117,6 +134,63 @@ proptest! {
         let mut wrong_root = root;
         flip(&mut wrong_root, bit);
         prop_assert!(verify_inclusion(i, size, &leaves[idx], &p.hashes, &wrong_root).is_err());
+    }
+
+    #[test]
+    fn consistency_proofs_verify_and_resist_tampering(
+        (old, new) in (1usize..1500).prop_flat_map(|n| (1..=n, Just(n))),
+        bit in 0usize..256,
+        pick in any::<prop::sample::Index>(),
+    ) {
+        let (log, leaves) = build(new);
+        let (m, n) = (old as u64, new as u64);
+        let r1 = log.root_at(m).unwrap();
+        let r2 = log.root_at(n).unwrap();
+        let p = log.consistency_proof(m, n).unwrap();
+        prop_assert_eq!(&p.hashes, &subproof(old, &leaves, true));
+        verify_consistency(m, n, &r1, &r2, &p.hashes).unwrap();
+
+        let parsed = tlog_rs::proof::ConsistencyProof::from_text(&p.to_text()).unwrap();
+        prop_assert_eq!(&parsed, &p);
+
+        if !p.hashes.is_empty() {
+            let mut bad = p.hashes.clone();
+            let j = pick.index(bad.len());
+            flip(&mut bad[j], bit);
+            prop_assert!(verify_consistency(m, n, &r1, &r2, &bad).is_err());
+            prop_assert!(verify_consistency(m, n, &r1, &r2, &p.hashes[..p.hashes.len() - 1]).is_err());
+        }
+        let mut longer = p.hashes.clone();
+        longer.push(r1);
+        prop_assert!(verify_consistency(m, n, &r1, &r2, &longer).is_err());
+        let (mut b1, mut b2) = (r1, r2);
+        flip(&mut b1, bit);
+        flip(&mut b2, bit);
+        prop_assert!(verify_consistency(m, n, &b1, &r2, &p.hashes).is_err());
+        prop_assert!(verify_consistency(m, n, &r1, &b2, &p.hashes).is_err());
+        if m != n {
+            // Swapping the trees must not verify.
+            prop_assert!(verify_consistency(n, m, &r2, &r1, &p.hashes).is_err());
+        }
+    }
+
+    /// A proof for a log that diverged (a different entry at some index
+    /// below `old`) must not verify against the honest log's old root.
+    #[test]
+    fn forked_history_is_detected(
+        (old, new) in (2usize..400).prop_flat_map(|n| (1..n, Just(n))),
+        victim in any::<prop::sample::Index>(),
+    ) {
+        let honest = build(new).0;
+        let mut es = entries(new);
+        let v = victim.index(old);
+        es[v] = b"rewritten history".to_vec();
+        let mut forked = Log::new(MemoryStorage::new());
+        forked.append_batch(&es).unwrap();
+        let p = forked.consistency_proof(old as u64, new as u64).unwrap();
+        let honest_old = honest.root_at(old as u64).unwrap();
+        let forked_new = forked.root().unwrap();
+        prop_assert!(verify_consistency(old as u64, new as u64, &honest_old, &forked_new, &p.hashes).is_err());
     }
 
     /// Appending one by one, in random batches, or all at once gives the
