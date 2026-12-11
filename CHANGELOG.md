@@ -19,3 +19,6 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Consistency proofs: generation (RFC 6962 `PROOF`) and verification
   (RFC 9162 section 2.1.4.2), tested against the transparency-dev
   consistency vectors and with property tests (tampering, forked history).
+- C2SP signed notes (Ed25519) and `tlog-checkpoint` checkpoints, tested
+  against the Go `sumdb/note` vectors and a real `sum.golang.org`
+  checkpoint.

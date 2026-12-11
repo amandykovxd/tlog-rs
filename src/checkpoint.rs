@@ -173,4 +173,35 @@ mod tests {
         let other = Signer::from_seed("example.com/log", &[8; 32]).unwrap();
         assert!(open_checkpoint(note.as_bytes(), &[other.verifier()], None).is_err());
     }
+
+    /// A real checkpoint served by the Go checksum database
+    /// (`https://sum.golang.org/latest`, fetched 2026-12-11), verified with
+    /// the public key embedded in the Go toolchain
+    /// (`cmd/go/internal/modfetch/key.go`). The note carries a second
+    /// signature with a different algorithm, which must be reported as
+    /// unverified rather than rejected.
+    #[test]
+    fn interop_sum_golang_org() {
+        let msg = include_str!("../tests/data/sum.golang.org-checkpoint.txt");
+        let v = Verifier::from_vkey(
+            "sum.golang.org+033de0ae+Ac4zctda0e5eza+HJyk9SxEdh+s3Ux18htTTAD8OuAn8",
+        )
+        .unwrap();
+        let sc = open_checkpoint(
+            msg.as_bytes(),
+            std::slice::from_ref(&v),
+            Some("go.sum database tree"),
+        )
+        .unwrap();
+        assert_eq!(sc.checkpoint.size, 73_374_886);
+        assert_eq!(
+            sc.checkpoint.root.to_base64(),
+            "fvg6X/DViUS6xqCxg2rLNhpBMTXWMJKsQ8ChLAmBcbA="
+        );
+        assert_eq!(sc.note.verified.len(), 1);
+        assert_eq!(sc.note.unverified.len(), 1);
+        // Flipping one digit of the size breaks the signature.
+        let tampered = msg.replace("73374886", "73374887");
+        assert!(open_checkpoint(tampered.as_bytes(), &[v], None).is_err());
+    }
 }
