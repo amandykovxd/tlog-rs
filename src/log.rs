@@ -3,7 +3,7 @@ use std::ops::Range;
 use crate::MAX_ENTRY_SIZE;
 use crate::error::{Error, Result};
 use crate::hash::{Hash, leaf_hash};
-use crate::proof::InclusionProof;
+use crate::proof::{ConsistencyProof, InclusionProof};
 use crate::storage::Storage;
 use crate::tree::{self, HashReader, new_stored_hashes, stored_hash_count, stored_hash_index};
 
@@ -138,6 +138,17 @@ impl<S: Storage> Log<S> {
             index,
             size,
             hashes: tree::inclusion_path(&self.storage, index, size)?,
+        })
+    }
+
+    /// Consistency proof between the trees of the first `old` and `new`
+    /// entries.
+    pub fn consistency_proof(&self, old: u64, new: u64) -> Result<ConsistencyProof> {
+        self.check_size(new)?;
+        Ok(ConsistencyProof {
+            old,
+            new,
+            hashes: tree::consistency_path(&self.storage, old, new)?,
         })
     }
 

@@ -2,8 +2,8 @@
 //!
 //! * Hashing follows RFC 6962 section 2.1 (unchanged in RFC 9162):
 //!   `leaf = SHA-256(0x00 || entry)`, `node = SHA-256(0x01 || left || right)`.
-//! * Inclusion proofs are generated with the RFC 6962 `PATH` definition
-//!   and verified with the RFC 9162 algorithm.
+//! * Inclusion and consistency proofs are generated with the RFC 6962
+//!   recursive definitions and verified with the RFC 9162 algorithms.
 //! * Storage is pluggable; [`storage::MemoryStorage`] is provided.
 //!
 //! ```
