@@ -16,7 +16,8 @@
 //! # Proofs
 //!
 //! Proofs are generated with the recursive definitions from RFC 6962
-//! section 2.1.1 (`PATH`), which RFC 9162 section 2.1.3 keeps unchanged. Every subtree hash the recursion
+//! section 2.1.1 (`PATH`) and 2.1.2 (`PROOF` / `SUBPROOF`), which RFC 9162
+//! section 2.1.3/2.1.4 keeps unchanged. Every subtree hash the recursion
 //! needs is assembled from at most `log2(n)` stored hashes.
 
 use crate::error::{Error, Result};
@@ -137,6 +138,44 @@ pub fn inclusion_path<R: HashReader + ?Sized>(r: &R, index: u64, size: u64) -> R
     }
     path.reverse();
     Ok(path)
+}
+
+/// RFC 6962 `PROOF(old, D[0:new])`: a consistency proof between the tree
+/// of the first `old` leaves and the tree of the first `new` leaves.
+///
+/// `old == new` yields an empty proof. `old == 0` is rejected: every tree is
+/// trivially consistent with the empty tree, and RFC 9162 does not define a
+/// proof for it.
+pub fn consistency_path<R: HashReader + ?Sized>(r: &R, old: u64, new: u64) -> Result<Vec<Hash>> {
+    if old == 0 || old > new {
+        return Err(Error::OutOfRange(format!(
+            "consistency proof requires 0 < old <= new (old={old}, new={new})"
+        )));
+    }
+    let mut proof = Vec::new();
+    // SUBPROOF(m, D[lo:hi], b), unrolled.
+    let (mut lo, mut hi, mut m, mut b) = (0u64, new, old, true);
+    loop {
+        let n = hi - lo;
+        if m == n {
+            if !b {
+                proof.push(subtree_hash(r, lo, hi)?);
+            }
+            break;
+        }
+        let k = split_point(n);
+        if m <= k {
+            proof.push(subtree_hash(r, lo + k, hi)?);
+            hi = lo + k;
+        } else {
+            proof.push(subtree_hash(r, lo, lo + k)?);
+            lo += k;
+            m -= k;
+            b = false;
+        }
+    }
+    proof.reverse();
+    Ok(proof)
 }
 
 #[cfg(test)]
