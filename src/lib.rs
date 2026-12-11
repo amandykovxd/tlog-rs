@@ -4,13 +4,35 @@
 //!   `leaf = SHA-256(0x00 || entry)`, `node = SHA-256(0x01 || left || right)`.
 //! * Inclusion proofs are generated with the RFC 6962 `PATH` definition
 //!   and verified with the RFC 9162 algorithm.
+//! * Storage is pluggable; [`storage::MemoryStorage`] is provided.
+//!
+//! ```
+//! use tlog_rs::{Log, hash::leaf_hash, storage::MemoryStorage};
+//!
+//! let mut log = Log::new(MemoryStorage::new());
+//! for e in ["a", "b", "c"] {
+//!     log.append(e.as_bytes())?;
+//! }
+//! let root = log.root()?;
+//!
+//! // Prove that "b" (index 1) is in the tree of size 3.
+//! let proof = log.inclusion_proof(1, 3)?;
+//! proof.verify(&leaf_hash(b"b"), &root)?;
+//! # Ok::<(), tlog_rs::Error>(())
+//! ```
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 mod error;
 pub mod hash;
+mod log;
 pub mod proof;
+pub mod storage;
 pub mod tree;
 
 pub use crate::error::{Error, Result};
+pub use crate::log::Log;
+
+/// Largest accepted entry, in bytes (16 MiB).
+pub const MAX_ENTRY_SIZE: usize = 16 << 20;

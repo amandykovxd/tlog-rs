@@ -7,6 +7,15 @@ pub enum Error {
     #[error("out of range: {0}")]
     OutOfRange(String),
 
+    /// An entry larger than [`crate::MAX_ENTRY_SIZE`] was rejected.
+    #[error("entry too large: {size} bytes (limit {limit})")]
+    EntryTooLarge {
+        /// Size of the rejected entry.
+        size: usize,
+        /// The configured limit.
+        limit: usize,
+    },
+
     /// Text input (proof, checkpoint, note, key) could not be parsed.
     #[error("malformed input: {0}")]
     Malformed(String),
