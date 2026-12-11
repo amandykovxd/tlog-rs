@@ -2,17 +2,294 @@
 
 [![CI](https://github.com/amandykovxd/tlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/amandykovxd/tlog-rs/actions/workflows/ci.yml)
 
-A small, single-node transparency log in Rust: an append-only Merkle
-tree with RFC 6962 hashing and RFC 9162 proof verification.
+A small, single-node **transparency log** in Rust: an append-only Merkle
+tree with RFC 6962 hashing, inclusion and consistency proofs, and
+Ed25519-signed checkpoints in the C2SP format (the format the Go checksum database
+serves).
 
-**Status: work in progress.** Implemented so far: hashing, the
-stored-hash layout, inclusion proofs (generation and verification) and an
-in-memory backend, tested against the
-[transparency-dev/merkle](https://github.com/transparency-dev/merkle)
-reference vectors. Consistency proofs, signed checkpoints, durable
-storage and a CLI are planned; see the issues.
+It is a learning-scale implementation, written to understand (and show)
+how the pieces of a transparency log fit together: the tree arithmetic,
+the proof algorithms, the signed tree head, and crash-safe storage. It is
+**not** a replacement for production systems such as Trillian, Tessera or
+Sigsum (see [comparison](#comparison)).
+
+## Why
+
+A tamper-evident log lets a writer prove two things to anyone holding a
+small signed checkpoint `(size, root hash)`:
+
+* **inclusion** — entry *e* is at index *i* of the tree of that size, and
+* **consistency** — the tree of size *m* is a prefix of the tree of size
+  *n*, i.e. nothing that was logged was later changed or removed.
+
+Both proofs are `O(log n)` hashes. Clients that gossip checkpoints can
+therefore detect a log that shows different histories to different
+people (a *split view*), which is the property Certificate Transparency
+and the Go module checksum database rely on.
+
+## What is implemented
+
+| Piece | Status | Spec |
+|---|---|---|
+| Leaf / node hashing | done | RFC 6962 §2.1 (unchanged in RFC 9162 §2.1.1) |
+| Inclusion proof generation | done | RFC 6962 §2.1.1 `PATH` |
+| Inclusion proof verification | done | RFC 9162 §2.1.3.2 |
+| Consistency proof generation | done | RFC 6962 §2.1.2 `PROOF`/`SUBPROOF` |
+| Consistency proof verification | done | RFC 9162 §2.1.4.2 |
+| Signed notes (Ed25519 only) | done | C2SP `signed-note` |
+| Checkpoints | done | C2SP `tlog-checkpoint` |
+| In-memory storage | done | |
+| Crash-safe file storage | done | own format, see [storage](#storage) |
+| CLI (`tlog`) | done | |
+| HTTP server | **not implemented** (planned, see issues) | |
+| RFC 9162 wire formats (TLS structs, `get-sth` JSON, SCTs) | **not implemented** | |
+| C2SP `tlog-tiles` (static tile API) | **not implemented** | |
+| Witness cosignatures (`tlog-cosignature`) | **not implemented** | |
+| Non-Ed25519 note signatures | **not implemented** (they are reported as unverified, as the spec requires) | |
+
+### Compatibility, measured rather than claimed
+
+* **Hashes and proofs** are checked against all 196 JSON verification
+  probes from [`transparency-dev/merkle`](https://github.com/transparency-dev/merkle/tree/main/testdata)
+  and its RFC 6962 reference roots/node hashes; for every happy-path probe
+  our *generated* proof is byte-identical to the reference proof
+  (`tests/vectors.rs`). One probe cannot be expressed in this API and is
+  listed explicitly in the test (Go accepts non-32-byte "roots" when the
+  two sizes are equal; our `Hash` type is exactly 32 bytes).
+* **Signed notes** reproduce the Go `golang.org/x/mod/sumdb/note` test
+  vectors byte for byte, and a real checkpoint fetched from
+  `sum.golang.org` verifies with the public key embedded in the Go
+  toolchain (`src/checkpoint.rs`, test `interop_sum_golang_org`).
+
+## Design
+
+```mermaid
+flowchart LR
+    subgraph writer["writer (tlog append)"]
+        E[entries] -->|"SHA-256(0x00 ‖ e)"| L[leaf hashes]
+        L -->|"SHA-256(0x01 ‖ l ‖ r)"| T[complete-subtree hashes]
+    end
+    subgraph disk["log directory"]
+        ED[(entries.dat)]
+        HD[(hashes.dat)]
+        HEAD[(HEAD: size + root)]
+    end
+    E -->|1. append + fsync| ED
+    T -->|2. append + fsync| HD
+    T -->|"3. write HEAD.tmp, fsync, rename, fsync dir"| HEAD
+    HD --> P["proof generation<br/>O(log² n) hash reads"]
+    HEAD --> C["checkpoint<br/>origin / size / root"]
+    C -->|Ed25519 signed note| V((verifiers))
+    P --> V
+```
+
+### Tree arithmetic
+
+Only hashes of *complete* subtrees (power-of-two sized, aligned) are
+stored — each exactly once, in the order in which they become computable
+while appending. This is the layout of Go's `sumdb/tlog`
+(`StoredHashIndex`): appending leaf `n` adds its leaf hash plus one hash
+for every subtree it completes, so the hash file is itself append-only
+and a tree of `n` leaves has `2n − popcount(n)` stored hashes. Any other
+subtree hash (`MTH(D[a:b])` for ragged right edges) is assembled from at
+most `log₂ n` stored hashes, so proofs need no extra index.
+
+### Storage
+
+`FileStorage` keeps three files and a lock:
+
+| file | contents |
+|---|---|
+| `entries.dat` | `TLOGENT1`, then records `len:u32be ‖ crc32:u32be ‖ data` |
+| `hashes.dat` | `TLOGHSH1`, then 32-byte stored hashes in append order |
+| `HEAD` | `tlog-rs head v1\n<size>\n<root hex>\n` — the commit record |
+| `LOCK` | exclusive advisory lock (`File::try_lock`) |
+
+An append writes the records, flushes, writes the hashes, flushes, then
+atomically replaces `HEAD` (write temp file, flush, `rename`, flush the
+directory). `File::sync_all` is `fsync` on Linux and `F_FULLFSYNC` on
+macOS. `HEAD` is the single source of truth for the committed size: on
+open, anything past it in the data files belongs to an append that never
+committed and is truncated; anything *missing or wrong* below it is
+reported as corruption and never silently repaired. On open the root in
+`HEAD` is recomputed from `hashes.dat` and every committed record's CRC is
+checked; `tlog check` additionally recomputes every hash from the
+entries.
+
+A batch of entries is one commit (four full flushes), so throughput
+comes from batching.
+
+## Usage
+
+Build: `cargo build --release` (binary: `target/release/tlog`). The
+transcript below was produced by running these commands.
+
+```console
+$ tlog init mylog --origin example.com/mylog
+initialised empty log in mylog
+private key: mylog/signing.key
+verifier key: example.com/mylog+217dd9b7+AeQuOUDRG5bfvUTE33xQDGpkCz0gvOAPOvXu3Hg4Fm78
+$ printf 'alpha\nbravo\ncharlie\n' | tlog append mylog --lines
+0 2a158d8afd48e3f88cb4195dfdb2a9e4817d95fa57fd34440d93f9aae5c4f82b
+1 798e6a07734241cb4ee9e30a512d3ac722a5fde3cbf9340755301d2715fd7810
+2 f931962f0917c346d447293c07b687ae1609f7003f8a44a06a75c4145b1e1929
+appended 3 entries; tree size is now 3
+$ tlog head mylog | tee cp3.txt
+example.com/mylog
+3
+1BhuPAWmIM5hOX6Di/vXbm8n5tfaoTxZ64Ko4JRgjhw=
+
+— example.com/mylog IX3Zt5O+Glbnrth+AssxlGOowaF4RErlfUaKLZbq2FrfMriQTujCLVmXqyfKECoqWZy243tDadjhGWIk4APqPecx1Q8=
+$ printf delta | tlog append mylog
+3 5c7117fb9edb0cec387257891105da6a6616722af247083e2d6eda671529cdc5
+appended 1 entries; tree size is now 4
+$ tlog head mylog > cp4.txt
+$ tlog prove-inclusion mylog 1 | tee incl.txt
+tlog-rs inclusion proof v1
+index 1
+size 4
+KhWNiv1I4/iMtBld/bKp5IF9lfpX/TREDZP5quXE+Cs=
+lJ1E3NYyvZD++G8zwhj2H1npiA+6NPoQu9ic3HBNg2A=
+$ printf bravo | tlog verify inclusion --vkey-file mylog/verifier.key --checkpoint cp4.txt --proof incl.txt -
+ok: entry 798e6a07734241cb4ee9e30a512d3ac722a5fde3cbf9340755301d2715fd7810 is at index 1 in example.com/mylog (tree size 4)
+$ printf bravO | tlog verify inclusion --vkey-file mylog/verifier.key --checkpoint cp4.txt --proof incl.txt -
+tlog: verification failed: inclusion proof yields root 481c7d3e0b1892e4b1473611d09afa441127d5e7771bc923cfc1d0a5ebdbf102, expected e872bf22aae12fbbdc419c9a6b42ee30943539d08c5de1297abc4f847d3c1644
+(exit status 1)
+$ tlog prove-consistency mylog 3 > cons.txt
+$ tlog verify consistency --vkey-file mylog/verifier.key --old cp3.txt --new cp4.txt --proof cons.txt
+ok: tree size 3 is a prefix of tree size 4 in example.com/mylog
+$ tlog check mylog
+ok: 4 entries, root 6HK/IqrhL7vcQZyaa0LuMJQ1OdCMXeEperxPhH08FkQ=
+```
+
+### Library
+
+```rust
+use tlog_rs::{Log, hash::leaf_hash, note::Signer, storage::FileStorage};
+
+let mut log = Log::new(FileStorage::create("my-log")?);
+log.append_batch(&[b"alpha".as_slice(), b"bravo", b"charlie"])?;
+
+let root = log.root()?;
+let proof = log.inclusion_proof(1, log.size())?;
+proof.verify(&leaf_hash(b"bravo"), &root)?;
+
+let signer = Signer::generate("example.com/mylog")?;
+let note = log.checkpoint(signer.name())?.sign(&[&signer])?;
+```
+
+The default feature is `cli`; use `default-features = false` for the
+library alone (dependencies: `sha2`,
+`ed25519-dalek`, `base64`, `crc32fast`, `getrandom`, `thiserror`).
+
+### Proof text format
+
+Proofs are exchanged in a small line-based format specific to this
+project (not a standard):
+
+```
+tlog-rs inclusion proof v1
+index <decimal>
+size <decimal>
+<base64 hash, one per line, leaf first>
+```
+
+Consistency proofs use `tlog-rs consistency proof v1` with `old`/`new`
+lines. Parsers are strict (no leading zeros, exactly 32-byte hashes, at
+most 128 hashes, trailing newline required). They are not fuzzed yet
+(see issues).
+
+## Threat model
+
+**What the log gives you.** If you hold a checkpoint signed by the log key
+and the log later gives you a valid consistency proof to a newer signed
+checkpoint, then the older tree is an exact prefix of the newer one. If
+two parties hold signed checkpoints of the same size with different roots,
+or a pair for which no consistency proof exists, that pair is
+cryptographic evidence that the log operator equivocated. An inclusion
+proof against a checkpoint shows the entry is committed to by that
+signature.
+
+**What it does not give you.**
+
+* **Split-view detection needs gossip or witnesses.** The log signs
+  whatever it likes; a malicious operator can show different, internally
+  consistent trees to different clients. Detecting this requires clients
+  to compare checkpoints, or independent witnesses that cosign them
+  (C2SP `tlog-witness`), neither of which is implemented here.
+* **Key compromise.** Whoever holds `signing.key` can sign any history.
+  `tlog init` writes the key next to the log with mode `0600` for
+  convenience; real deployments keep it elsewhere (`--key-file`), ideally
+  in an HSM, which this project does not support.
+* **Availability and censorship.** Nothing stops the operator from
+  refusing to log an entry or from deleting the log.
+* **Entry semantics.** The log proves *that* bytes were logged, not that
+  they are true, well-formed or authorised.
+* **Local attackers** who can write to the log directory can rewrite it
+  arbitrarily (including `HEAD`); this is detected only by clients that
+  hold an older signed checkpoint and ask for a consistency proof.
+* **Durability** relies on the OS and device honouring `fsync`/
+  `F_FULLFSYNC`. Crash recovery is tested by constructing every torn-write
+  state of an interrupted append by hand (`tests/recovery.rs`) and by
+  SIGKILLing the CLI mid-append (`tests/cli.rs`); it has **not** been
+  tested with real power loss or fault-injecting file systems.
+* **Side channels.** Verification compares public data and is not
+  constant-time; signing uses `ed25519-dalek`.
+
+## Limitations
+
+* Single writer, single node; the whole log is behind one lock and the
+  `LOCK` file prevents a second process from opening it at all (even
+  read-only commands such as `tlog head` fail while another process holds
+  it).
+* On open, entry offsets are rebuilt by scanning `entries.dat`, so open
+  time and memory (8 bytes per entry) grow linearly with the log.
+* Entries are limited to 16 MiB.
+* Proof generation does `O(log² n)` 32-byte positional reads; there is no
+  cache.
+* Windows: the code builds against Windows APIs (`seek_read`/
+  `seek_write`), but it is not tested in CI, and directory fsync is a
+  no-op there.
+* No HTTP server, no log pruning, no tiles, no RFC 9162 wire formats, no
+  SCTs.
+* No fuzzing and no benchmarks yet (see issues), so there are no
+  performance numbers in this README.
+
+## Comparison
+
+These are mature, production systems; tlog-rs is a learning-scale,
+single-node implementation of the same core ideas.
+
+| | tlog-rs | [Trillian](https://github.com/google/trillian) | [Tessera](https://github.com/transparency-dev/tessera) | [Sigsum](https://www.sigsum.org/) |
+|---|---|---|---|---|
+| What it is | library + CLI, no witnessing | general-purpose log server (gRPC); historically the backend of Google's CT logs | library for building tile-based ("static") logs | a minimal log design in which witness cosigning is central |
+| Scale | one process, one machine, local files | distributed, database-backed | designed for large public logs on cloud or POSIX storage | public service |
+| Production use | none | yes | yes | yes |
+
+The rows about the other projects are a summary of their public
+documentation, not something this repository tests. If you need a transparency log for real, use one of those.
+
+## Testing
+
+```sh
+cargo test --all-features
+```
+
+| suite | what it checks |
+|---|---|
+| unit tests (`src/`) | hashing, tree arithmetic, text formats, Go `note` vectors, a real `sum.golang.org` checkpoint |
+| `tests/vectors.rs` | all 196 transparency-dev/merkle probes; RFC 6962 reference roots and node hashes; generated proofs byte-identical to reference proofs |
+| `tests/properties.rs` | proptest: roots/proofs equal a naive transcription of RFC 6962; every proof verifies; bit flips, truncation, extension, wrong leaf/index/root and forked histories fail; batching does not change the tree; file and memory backends agree across reopen |
+| `tests/recovery.rs` | every torn prefix of an uncommitted append is discarded; zero-filled tails; stale `HEAD.tmp`; corruption of committed data is reported, not repaired; locking |
+| `tests/cli.rs` | end-to-end CLI workflow; SIGKILL during `tlog append` leaves whole batches only |
+
+At the time of writing `cargo test --all-features` runs 52 test
+functions (including one doctest). CI runs fmt, clippy (`-D warnings`,
+with and without default features), tests on Ubuntu and macOS, the MSRV
+(1.89) tests, docs and `cargo-deny`.
 
 ## License
 
-Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE)
-or [MIT license](LICENSE-MIT) at your option.
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT) at your option. Test vectors under
+`tests/data/transparency-dev/` are Apache-2.0 (see the README there).
