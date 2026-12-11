@@ -1,6 +1,7 @@
 use std::ops::Range;
 
 use crate::MAX_ENTRY_SIZE;
+use crate::checkpoint::Checkpoint;
 use crate::error::{Error, Result};
 use crate::hash::{Hash, leaf_hash};
 use crate::proof::{ConsistencyProof, InclusionProof};
@@ -149,6 +150,16 @@ impl<S: Storage> Log<S> {
             old,
             new,
             hashes: tree::consistency_path(&self.storage, old, new)?,
+        })
+    }
+
+    /// The current tree head as an unsigned checkpoint.
+    pub fn checkpoint(&self, origin: &str) -> Result<Checkpoint> {
+        Ok(Checkpoint {
+            origin: origin.to_owned(),
+            size: self.size(),
+            root: self.root()?,
+            extensions: Vec::new(),
         })
     }
 
