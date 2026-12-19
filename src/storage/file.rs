@@ -5,9 +5,15 @@
 //! | file          | contents                                                     |
 //! |---------------|--------------------------------------------------------------|
 //! | `entries.dat` | magic `TLOGENT1`, then records `len:u32be crc32:u32be data`  |
+//! | `index.dat`   | magic `TLOGIDX1`, then one 16-byte slot per entry            |
 //! | `hashes.dat`  | magic `TLOGHSH1`, then 32-byte stored hashes (append order)  |
 //! | `HEAD`        | commit record: `tlog-rs head v1\n<size>\n<root hex>\n`         |
 //! | `LOCK`        | exclusive advisory lock held while the log is open           |
+//!
+//! Index slot `i` is `offset:u64be len:u32be crc32:u32be`: where record `i`
+//! starts in `entries.dat`, its data length, and a CRC-32 of
+//! `i:u64be offset:u64be len:u32be`. Including `i` means a slot copied to
+//! the wrong position fails its check.
 //!
 //! # Commit protocol
 //!
@@ -16,20 +22,40 @@
 //! step:
 //!
 //! 1. append the entry records to `entries.dat`;
-//! 2. append the new stored hashes to `hashes.dat`;
-//! 3. write `HEAD.tmp`, flush it, `rename` it over `HEAD`, flush the
+//! 2. append their slots to `index.dat`;
+//! 3. append the new stored hashes to `hashes.dat`;
+//! 4. write `HEAD.tmp`, flush it, `rename` it over `HEAD`, flush the
 //!    directory.
 //!
 //! `HEAD` is the single source of truth for the committed size. Data past
-//! the committed size in `entries.dat`/`hashes.dat` belongs to an append
-//! that never committed (it may be torn, zero-filled or complete) and is
-//! truncated away on open. Missing or corrupted data *below* the committed
-//! size is never repaired: it is reported as [`Error::Corrupt`].
+//! the committed size in the `.dat` files belongs to an append that never
+//! committed (it may be torn, zero-filled or complete) and is truncated
+//! away on open. Missing or corrupted data *below* the committed size in
+//! `entries.dat` or `hashes.dat` is never repaired: it is reported as
+//! [`Error::Corrupt`].
 //!
-//! On open the committed root hash in `HEAD` is recomputed from
-//! `hashes.dat` and every committed record's CRC-32 is checked.
-//! [`crate::Log::verify_storage`] additionally recomputes every hash from
-//! the entries.
+//! # Opening
+//!
+//! `index.dat` is derived from `entries.dat` and is treated as a cache:
+//! it is never trusted without a check, and it is rebuilt rather than
+//! reported as corrupt. On open the last committed slot is checked against
+//! the record it points to (slot CRC, record length, record CRC). If that
+//! passes, open does not read the rest of `entries.dat`. If the index is
+//! missing (a log created before it existed), has a bad header, has fewer
+//! slots than `HEAD` says, or its last slot fails the check, the missing
+//! slots are rebuilt by scanning `entries.dat`, which checks the CRC of
+//! every record it reads. [`FileStorage::recovery`] reports what was
+//! rebuilt or discarded.
+//!
+//! Every read of an entry checks its slot CRC, that the slot and the
+//! record agree on the length, and the record CRC, so a damaged slot below
+//! the last one is reported as [`Error::Corrupt`] instead of returning the
+//! wrong bytes; removing `index.dat` and reopening rebuilds it.
+//!
+//! The committed root hash in `HEAD` is recomputed from `hashes.dat` on
+//! every open. [`crate::Log::verify_storage`] (`tlog check`) reads every
+//! entry, so it checks every slot and record CRC, and recomputes every
+//! hash from the entries.
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
@@ -43,13 +69,18 @@ use crate::tree::{HashReader, root_hash, stored_hash_count};
 
 const ENTRIES: &str = "entries.dat";
 const HASHES: &str = "hashes.dat";
+const INDEX: &str = "index.dat";
+const INDEX_TMP: &str = "index.dat.tmp";
 const HEAD: &str = "HEAD";
 const HEAD_TMP: &str = "HEAD.tmp";
 const LOCK: &str = "LOCK";
 const ENTRIES_MAGIC: &[u8; 8] = b"TLOGENT1";
 const HASHES_MAGIC: &[u8; 8] = b"TLOGHSH1";
+const INDEX_MAGIC: &[u8; 8] = b"TLOGIDX1";
 const MAGIC_LEN: u64 = 8;
 const RECORD_HEADER: u64 = 8;
+/// One `index.dat` slot: `offset:u64be len:u32be crc32:u32be`.
+const SLOT: u64 = 16;
 const HEAD_HEADER: &str = "tlog-rs head v1";
 
 /// What [`FileStorage::open`] had to discard to get back to the last
@@ -60,6 +91,12 @@ pub struct Recovery {
     pub discarded_entry_bytes: u64,
     /// Bytes of uncommitted hashes truncated from `hashes.dat`.
     pub discarded_hash_bytes: u64,
+    /// Bytes of uncommitted or unusable slots truncated from `index.dat`.
+    pub discarded_index_bytes: u64,
+    /// Number of `index.dat` slots rebuilt by scanning `entries.dat`
+    /// (because the index was missing, as in logs created before it
+    /// existed, or short, or failed its check).
+    pub rebuilt_index_slots: u64,
     /// Whether a stale `HEAD.tmp` from an interrupted commit was removed.
     pub removed_stale_head: bool,
 }
@@ -79,8 +116,7 @@ pub struct FileStorage {
     _lock: File,
     entries: File,
     hashes: File,
-    /// Start offset of every committed record in `entries.dat`.
-    offsets: Vec<u64>,
+    index: File,
     entries_end: u64,
     size: u64,
     /// Set after a failed append: the on-disk state past the committed size
@@ -100,13 +136,20 @@ impl FileStorage {
         let dir = dir.as_ref();
         fs::create_dir_all(dir)?;
         let lock = lock_dir(dir)?;
-        if dir.join(HEAD).exists() || dir.join(ENTRIES).exists() || dir.join(HASHES).exists() {
+        if [HEAD, ENTRIES, HASHES, INDEX]
+            .iter()
+            .any(|name| dir.join(name).exists())
+        {
             return Err(Error::Io(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 format!("{} already contains a log", dir.display()),
             )));
         }
-        for (name, magic) in [(ENTRIES, ENTRIES_MAGIC), (HASHES, HASHES_MAGIC)] {
+        for (name, magic) in [
+            (ENTRIES, ENTRIES_MAGIC),
+            (HASHES, HASHES_MAGIC),
+            (INDEX, INDEX_MAGIC),
+        ] {
             let mut f = OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -139,7 +182,8 @@ impl FileStorage {
             .read(true)
             .write(true)
             .open(dir.join(ENTRIES))?;
-        let (offsets, entries_end) = scan_entries(&entries, size)?;
+        check_magic(&entries, ENTRIES_MAGIC, ENTRIES)?;
+        let (index, entries_end) = open_index(dir, &entries, size, &mut recovery)?;
         let file_len = entries.metadata()?.len();
         if file_len > entries_end {
             recovery.discarded_entry_bytes = file_len - entries_end;
@@ -170,7 +214,7 @@ impl FileStorage {
             _lock: lock,
             entries,
             hashes,
-            offsets,
+            index,
             entries_end,
             size,
             poisoned: false,
@@ -202,14 +246,14 @@ impl FileStorage {
             .map(|e| e.len() + RECORD_HEADER as usize)
             .sum();
         let mut buf = Vec::with_capacity(total);
-        let mut new_offsets = Vec::with_capacity(entries.len());
+        let mut slots = Vec::with_capacity(entries.len() * SLOT as usize);
         let mut off = self.entries_end;
-        for e in entries {
+        for (i, e) in (self.size..).zip(entries) {
             let len = u32::try_from(e.len()).map_err(|_| Error::EntryTooLarge {
                 size: e.len(),
                 limit: MAX_ENTRY_SIZE,
             })?;
-            new_offsets.push(off);
+            slots.extend_from_slice(&encode_slot(i, off, len));
             buf.extend_from_slice(&len.to_be_bytes());
             buf.extend_from_slice(&crc32fast::hash(e).to_be_bytes());
             buf.extend_from_slice(e);
@@ -218,7 +262,11 @@ impl FileStorage {
         write_all_at(&self.entries, &buf, self.entries_end)?;
         self.entries.sync_all()?;
 
-        // 2. Stored hashes.
+        // 2. Index slots.
+        write_all_at(&self.index, &slots, slot_offset(self.size))?;
+        self.index.sync_all()?;
+
+        // 3. Stored hashes.
         let mut hbuf = Vec::with_capacity(hashes.len() * HASH_SIZE);
         for h in hashes {
             hbuf.extend_from_slice(h.as_bytes());
@@ -227,11 +275,10 @@ impl FileStorage {
         write_all_at(&self.hashes, &hbuf, hoff)?;
         self.hashes.sync_all()?;
 
-        // 3. Commit.
+        // 4. Commit.
         let new_size = self.size + entries.len() as u64;
         write_head(&self.dir, new_size, &root)?;
 
-        self.offsets.extend(new_offsets);
         self.entries_end = off;
         self.size = new_size;
         Ok(())
@@ -255,20 +302,31 @@ impl Storage for FileStorage {
     }
 
     fn entry(&self, index: u64) -> Result<Vec<u8>> {
-        let off = usize::try_from(index)
-            .ok()
-            .and_then(|i| self.offsets.get(i))
-            .copied()
-            .ok_or_else(|| Error::OutOfRange(format!("entry {index}")))?;
-        let mut hdr = [0u8; RECORD_HEADER as usize];
-        read_exact_at(&self.entries, &mut hdr, off)?;
-        let (len, crc) = parse_record_header(&hdr);
-        let mut data = vec![0u8; len as usize];
-        read_exact_at(&self.entries, &mut data, off + RECORD_HEADER)?;
-        if crc32fast::hash(&data) != crc {
+        if index >= self.size {
+            return Err(Error::OutOfRange(format!("entry {index}")));
+        }
+        let (off, len) = read_slot(&self.index, index)?
+            .filter(|&(off, len)| off + RECORD_HEADER + u64::from(len) <= self.entries_end)
+            .ok_or_else(|| {
+                corrupt(format!(
+                    "{INDEX}: slot {index} is damaged; \
+                     remove {INDEX} and reopen the log to rebuild it"
+                ))
+            })?;
+        let mut rec = vec![0u8; (RECORD_HEADER + u64::from(len)) as usize];
+        read_exact_at(&self.entries, &mut rec, off)?;
+        let (hdr, data) = rec.split_at(RECORD_HEADER as usize);
+        let (rlen, crc) = parse_record_header(hdr.try_into().expect("header size"));
+        if rlen != len {
+            return Err(corrupt(format!(
+                "entry {index}: {INDEX} says {len} bytes, {ENTRIES} says {rlen}"
+            )));
+        }
+        if crc32fast::hash(data) != crc {
             return Err(corrupt(format!("entry {index}: CRC mismatch")));
         }
-        Ok(data)
+        rec.drain(..RECORD_HEADER as usize);
+        Ok(rec)
     }
 
     fn append(&mut self, entries: &[&[u8]], hashes: &[Hash], root: Hash) -> Result<()> {
@@ -318,16 +376,164 @@ fn check_magic(f: &File, magic: &[u8; 8], name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads and checks the first `size` records. Returns their offsets and
-/// the offset just past the last one.
-fn scan_entries(f: &File, size: u64) -> Result<(Vec<u64>, u64)> {
-    check_magic(f, ENTRIES_MAGIC, ENTRIES)?;
+fn slot_offset(index: u64) -> u64 {
+    MAGIC_LEN + index * SLOT
+}
+
+fn slot_crc(index: u64, off: u64, len: u32) -> u32 {
+    let mut h = crc32fast::Hasher::new();
+    h.update(&index.to_be_bytes());
+    h.update(&off.to_be_bytes());
+    h.update(&len.to_be_bytes());
+    h.finalize()
+}
+
+fn encode_slot(index: u64, off: u64, len: u32) -> [u8; SLOT as usize] {
+    let mut b = [0u8; SLOT as usize];
+    b[..8].copy_from_slice(&off.to_be_bytes());
+    b[8..12].copy_from_slice(&len.to_be_bytes());
+    b[12..].copy_from_slice(&slot_crc(index, off, len).to_be_bytes());
+    b
+}
+
+/// Reads index slot `index`. Returns `None` if the slot fails its CRC or
+/// describes an impossible record; the caller must not use it then.
+fn read_slot(f: &File, index: u64) -> Result<Option<(u64, u32)>> {
+    let mut b = [0u8; SLOT as usize];
+    match read_exact_at(f, &mut b, slot_offset(index)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let off = u64::from_be_bytes(b[..8].try_into().expect("8 bytes"));
+    let len = u32::from_be_bytes(b[8..12].try_into().expect("4 bytes"));
+    let crc = u32::from_be_bytes(b[12..].try_into().expect("4 bytes"));
+    if crc != slot_crc(index, off, len) || off < MAGIC_LEN || len as usize > MAX_ENTRY_SIZE {
+        return Ok(None);
+    }
+    Ok(Some((off, len)))
+}
+
+/// Checks index slot `index` against `entries.dat`: the slot's own CRC,
+/// then the record it points to (length and CRC). Returns the offset just
+/// past that record, or `None` if anything disagrees.
+fn check_slot(index_file: &File, entries: &File, index: u64) -> Result<Option<u64>> {
+    let Some((off, len)) = read_slot(index_file, index)? else {
+        return Ok(None);
+    };
+    let end = off + RECORD_HEADER + u64::from(len);
+    if end > entries.metadata()?.len() {
+        return Ok(None);
+    }
+    let mut rec = vec![0u8; (end - off) as usize];
+    read_exact_at(entries, &mut rec, off)?;
+    let (hdr, data) = rec.split_at(RECORD_HEADER as usize);
+    let (rlen, crc) = parse_record_header(hdr.try_into().expect("header size"));
+    if rlen != len || crc32fast::hash(data) != crc {
+        return Ok(None);
+    }
+    Ok(Some(end))
+}
+
+/// Opens `index.dat` and makes it describe exactly the `size` committed
+/// records. Returns it with the offset just past the last committed record.
+///
+/// The index is a cache of `entries.dat` and is never trusted blindly. The
+/// last committed slot is checked against the record it points to; if it
+/// passes, the slots before it are taken as written (each is still checked
+/// against its record when read). Slots past `size` are truncated. If the
+/// index is missing, has a bad header, is short, or its last slot fails the
+/// check, the missing slots are rebuilt by scanning `entries.dat` (which
+/// checks every scanned record's CRC).
+fn open_index(dir: &Path, entries: &File, size: u64, rec: &mut Recovery) -> Result<(File, u64)> {
+    let path = dir.join(INDEX);
+    let existing = match OpenOptions::new().read(true).write(true).open(&path) {
+        Ok(f) => Some(f),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.into()),
+    };
+    let existing_len = match &existing {
+        Some(f) => f.metadata()?.len(),
+        None => 0,
+    };
+    let mut index = existing.filter(|f| check_magic(f, INDEX_MAGIC, INDEX).is_ok());
+
+    // How many leading slots can be kept, and where the next record starts.
+    // A file whose last slot fails the check is not reused at all.
+    let (keep, start) = match &index {
+        None => (0, MAGIC_LEN),
+        Some(f) => {
+            let have = f.metadata()?.len().saturating_sub(MAGIC_LEN) / SLOT;
+            match have.min(size) {
+                0 => (0, MAGIC_LEN),
+                n => match check_slot(f, entries, n - 1)? {
+                    Some(end) => (n, end),
+                    None => {
+                        index = None;
+                        (0, MAGIC_LEN)
+                    }
+                },
+            }
+        }
+    };
+
+    let (slots, end) = scan_entries(entries, keep, size, start)?;
+    rec.rebuilt_index_slots = size - keep;
+
+    let index = match index {
+        Some(f) => {
+            let have = f.metadata()?.len();
+            let want = slot_offset(keep);
+            if have > want {
+                // Anything past `keep` is either uncommitted or replaced
+                // below.
+                rec.discarded_index_bytes = have - want;
+                f.set_len(want)?;
+            }
+            if !slots.is_empty() {
+                write_all_at(&f, &slots, want)?;
+            }
+            if have != want || !slots.is_empty() {
+                f.sync_all()?;
+            }
+            f
+        }
+        None => {
+            // Nothing usable: write a fresh index next to the old one and
+            // swap it in, so a crash here leaves either file whole.
+            rec.discarded_index_bytes = existing_len;
+            let tmp = dir.join(INDEX_TMP);
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .open(&tmp)?;
+                f.write_all(INDEX_MAGIC)?;
+                f.write_all(&slots)?;
+                f.sync_all()?;
+            }
+            fs::rename(&tmp, &path)?;
+            sync_dir(dir)?;
+            OpenOptions::new().read(true).write(true).open(&path)?
+        }
+    };
+    Ok((index, end))
+}
+
+/// Reads and checks records `first..size`, the first of which starts at
+/// `start`. Returns their encoded index slots and the offset just past the
+/// last one.
+fn scan_entries(f: &File, first: u64, size: u64, start: u64) -> Result<(Vec<u8>, u64)> {
+    let mut slots = Vec::new();
+    if first == size {
+        return Ok((slots, start));
+    }
     let mut r = BufReader::with_capacity(1 << 20, f);
-    r.seek(SeekFrom::Start(MAGIC_LEN))?;
-    let mut offsets = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
-    let mut off = MAGIC_LEN;
+    r.seek(SeekFrom::Start(start))?;
+    let mut off = start;
     let mut data = Vec::new();
-    for i in 0..size {
+    for i in first..size {
         let mut hdr = [0u8; RECORD_HEADER as usize];
         r.read_exact(&mut hdr).map_err(|e| {
             if e.kind() == io::ErrorKind::UnexpectedEof {
@@ -355,10 +561,10 @@ fn scan_entries(f: &File, size: u64) -> Result<(Vec<u64>, u64)> {
                 "{ENTRIES}: committed entry {i} fails its CRC"
             )));
         }
-        offsets.push(off);
+        slots.extend_from_slice(&encode_slot(i, off, len));
         off += RECORD_HEADER + u64::from(len);
     }
-    Ok((offsets, off))
+    Ok((slots, off))
 }
 
 fn read_head(dir: &Path) -> Result<(u64, Hash)> {

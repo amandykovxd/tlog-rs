@@ -71,12 +71,14 @@ flowchart LR
     end
     subgraph disk["log directory"]
         ED[(entries.dat)]
+        ID[(index.dat)]
         HD[(hashes.dat)]
         HEAD[(HEAD: size + root)]
     end
     E -->|1. append + fsync| ED
-    T -->|2. append + fsync| HD
-    T -->|"3. write HEAD.tmp, fsync, rename, fsync dir"| HEAD
+    E -->|"2. offsets: append + fsync"| ID
+    T -->|3. append + fsync| HD
+    T -->|"4. write HEAD.tmp, fsync, rename, fsync dir"| HEAD
     HD --> P["proof generation<br/>O(log² n) hash reads"]
     HEAD --> C["checkpoint<br/>origin / size / root"]
     C -->|Ed25519 signed note| V((verifiers))
@@ -96,27 +98,42 @@ most `log₂ n` stored hashes, so proofs need no extra index.
 
 ### Storage
 
-`FileStorage` keeps three files and a lock:
+`FileStorage` keeps four files and a lock:
 
 | file | contents |
 |---|---|
 | `entries.dat` | `TLOGENT1`, then records `len:u32be ‖ crc32:u32be ‖ data` |
+| `index.dat` | `TLOGIDX1`, then one 16-byte slot per entry: `offset:u64be ‖ len:u32be ‖ crc32:u32be` (the CRC covers the entry number, offset and length) |
 | `hashes.dat` | `TLOGHSH1`, then 32-byte stored hashes in append order |
 | `HEAD` | `tlog-rs head v1\n<size>\n<root hex>\n` — the commit record |
 | `LOCK` | exclusive advisory lock (`File::try_lock`) |
 
-An append writes the records, flushes, writes the hashes, flushes, then
-atomically replaces `HEAD` (write temp file, flush, `rename`, flush the
-directory). `File::sync_all` is `fsync` on Linux and `F_FULLFSYNC` on
-macOS. `HEAD` is the single source of truth for the committed size: on
-open, anything past it in the data files belongs to an append that never
-committed and is truncated; anything *missing or wrong* below it is
-reported as corruption and never silently repaired. On open the root in
-`HEAD` is recomputed from `hashes.dat` and every committed record's CRC is
-checked; `tlog check` additionally recomputes every hash from the
-entries.
+An append writes the records, flushes, writes their index slots,
+flushes, writes the hashes, flushes, then atomically replaces `HEAD`
+(write temp file, flush, `rename`, flush the directory). `File::sync_all`
+is `fsync` on Linux and `F_FULLFSYNC` on macOS. `HEAD` is the single
+source of truth for the committed size: on open, anything past it in the
+data files belongs to an append that never committed and is truncated;
+anything *missing or wrong* below it in `entries.dat` or `hashes.dat` is
+reported as corruption and never silently repaired.
 
-A batch of entries is one commit (four full flushes), so throughput
+`index.dat` only records where each entry starts, so it is treated as a
+cache of `entries.dat`. On open the last committed slot is checked
+against the record it points to (slot CRC, length, record CRC); the rest
+of `entries.dat` is not read. If the index is missing, short, has a bad
+header or its last slot fails that check, the missing slots are rebuilt
+by scanning `entries.dat` (checking every record's CRC on the way). Logs
+created before `index.dat` existed are upgraded this way on their first
+open, without any other change. Every entry read checks its slot and its
+record, so a damaged slot further down makes that read fail with a
+corruption error instead of returning the wrong bytes; delete
+`index.dat` and reopen to rebuild it.
+
+On open the root in `HEAD` is recomputed from `hashes.dat`. `tlog check`
+reads every entry (so it checks every slot and record CRC) and
+recomputes every hash from the entries.
+
+A batch of entries is one commit (five full flushes), so throughput
 comes from batching.
 
 ## Usage
@@ -242,8 +259,12 @@ signature.
   `LOCK` file prevents a second process from opening it at all (even
   read-only commands such as `tlog head` fail while another process holds
   it).
-* On open, entry offsets are rebuilt by scanning `entries.dat`, so open
-  time and memory (8 bytes per entry) grow linearly with the log.
+* Open does not read `entries.dat` as a whole any more (see Storage),
+  so damage to a committed entry other than the last is found when that
+  entry is read or by `tlog check`, not on open.
+* Rebuilding `index.dat` (first open of an older log, or after damage)
+  still scans all of `entries.dat` and holds the new slots (16 bytes per
+  entry) in memory while writing them.
 * Entries are limited to 16 MiB.
 * Proof generation does `O(log² n)` 32-byte positional reads; there is no
   cache.
@@ -280,10 +301,10 @@ cargo test --all-features
 | unit tests (`src/`) | hashing, tree arithmetic, text formats, Go `note` vectors, a real `sum.golang.org` checkpoint |
 | `tests/vectors.rs` | all 196 transparency-dev/merkle probes; RFC 6962 reference roots and node hashes; generated proofs byte-identical to reference proofs |
 | `tests/properties.rs` | proptest: roots/proofs equal a naive transcription of RFC 6962; every proof verifies; bit flips, truncation, extension, wrong leaf/index/root and forked histories fail; batching does not change the tree; file and memory backends agree across reopen |
-| `tests/recovery.rs` | every torn prefix of an uncommitted append is discarded; zero-filled tails; stale `HEAD.tmp`; corruption of committed data is reported, not repaired; locking |
+| `tests/recovery.rs` | every torn prefix of an uncommitted append is discarded; zero-filled tails; stale `HEAD.tmp`; corruption of committed data is reported, not repaired; `index.dat` truncated at every byte, with a damaged header or slot, or missing (older logs) is rebuilt or reported, never trusted; locking |
 | `tests/cli.rs` | end-to-end CLI workflow; SIGKILL during `tlog append` leaves whole batches only |
 
-At the time of writing `cargo test --all-features` runs 52 test
+At the time of writing `cargo test --all-features` runs 61 test
 functions (including one doctest). CI runs fmt, clippy (`-D warnings`,
 with and without default features), tests on Ubuntu and macOS, the MSRV
 (1.89) tests, docs and `cargo-deny`.
