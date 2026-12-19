@@ -27,3 +27,8 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `Log::verify_storage` for full integrity checks.
 - `tlog` command-line tool: `init`, `append`, `head`, `get`,
   `prove-inclusion`, `prove-consistency`, `verify`, `check`.
+- `index.dat`: a persisted entry offset index, so `FileStorage::open`
+  checks only the last committed record instead of reading all of
+  `entries.dat`, and no longer keeps the offsets in memory. Logs without
+  the file are upgraded on their first open. `Recovery` gained
+  `discarded_index_bytes` and `rebuilt_index_slots`.
