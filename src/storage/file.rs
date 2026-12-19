@@ -452,9 +452,14 @@ fn open_index(dir: &Path, entries: &File, size: u64, rec: &mut Recovery) -> Resu
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    let index = existing.filter(|f| check_magic(f, INDEX_MAGIC, INDEX).is_ok());
+    let existing_len = match &existing {
+        Some(f) => f.metadata()?.len(),
+        None => 0,
+    };
+    let mut index = existing.filter(|f| check_magic(f, INDEX_MAGIC, INDEX).is_ok());
 
     // How many leading slots can be kept, and where the next record starts.
+    // A file whose last slot fails the check is not reused at all.
     let (keep, start) = match &index {
         None => (0, MAGIC_LEN),
         Some(f) => {
@@ -463,7 +468,10 @@ fn open_index(dir: &Path, entries: &File, size: u64, rec: &mut Recovery) -> Resu
                 0 => (0, MAGIC_LEN),
                 n => match check_slot(f, entries, n - 1)? {
                     Some(end) => (n, end),
-                    None => (0, MAGIC_LEN),
+                    None => {
+                        index = None;
+                        (0, MAGIC_LEN)
+                    }
                 },
             }
         }
@@ -473,7 +481,7 @@ fn open_index(dir: &Path, entries: &File, size: u64, rec: &mut Recovery) -> Resu
     rec.rebuilt_index_slots = size - keep;
 
     let index = match index {
-        Some(f) if keep > 0 => {
+        Some(f) => {
             let have = f.metadata()?.len();
             let want = slot_offset(keep);
             if have > want {
@@ -490,12 +498,10 @@ fn open_index(dir: &Path, entries: &File, size: u64, rec: &mut Recovery) -> Resu
             }
             f
         }
-        old => {
+        None => {
             // Nothing usable: write a fresh index next to the old one and
             // swap it in, so a crash here leaves either file whole.
-            if let Some(f) = old {
-                rec.discarded_index_bytes = f.metadata()?.len();
-            }
+            rec.discarded_index_bytes = existing_len;
             let tmp = dir.join(INDEX_TMP);
             {
                 let mut f = OpenOptions::new()
