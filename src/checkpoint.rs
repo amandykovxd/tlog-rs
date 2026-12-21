@@ -252,4 +252,88 @@ mod tests {
         let tampered = msg.replace("73374886", "73374887");
         assert!(open_checkpoint(tampered.as_bytes(), &[v], None).is_err());
     }
+
+    /// A real checkpoint of the age keyserver's log
+    /// (`https://keyserver.geomys.org/tlog/checkpoint`, fetched 2026-12-21),
+    /// signed by the log and cosigned by two public witnesses, verified with
+    /// the keys from the log's published witness policy (see
+    /// `tests/data/witness/README.md`).
+    #[test]
+    fn interop_witness_cosignatures() {
+        let msg = include_str!("../tests/data/witness/keyserver.geomys.org-checkpoint.txt");
+        let log = Verifier::from_vkey(
+            "keyserver.geomys.org+16b31509+ARLJ+pmTj78HzTeBj04V+LVfB+GFAQyrg54CRIju7Nn8",
+        )
+        .unwrap();
+        let witnesses = [
+            "transparency.dev/DEV:witness-little-garden+d8042a87+BCtusOxINQNUTN5Oj8HObRkh2yHf/MwYaGX4CPdiVEPM",
+            "witness.stagemole.eu+67f7aea0+BEqSG3yu9YrmcM3BHvQYTxwFj3uSWakQepafafpUqklv",
+            "witness.navigli.sunlight.geomys.org+a3e00fe2+BNy/co4C1Hn1p+INwJrfUlgz7W55dSZReusH/GhUhJ/G",
+        ]
+        .map(|v| Verifier::from_vkey(v).unwrap());
+        let mut known = vec![log];
+        known.extend(witnesses.iter().cloned());
+        let sc = open_checkpoint(msg.as_bytes(), &known, Some("keyserver.geomys.org")).unwrap();
+        assert_eq!(sc.checkpoint.size, 87);
+        let signers: Vec<_> = sc
+            .note
+            .verified
+            .iter()
+            .map(|s| (s.name.as_str(), s.timestamp))
+            .collect();
+        assert_eq!(
+            signers,
+            [
+                ("keyserver.geomys.org", None),
+                ("witness.navigli.sunlight.geomys.org", Some(1797855460)),
+                (
+                    "transparency.dev/DEV:witness-little-garden",
+                    Some(1797855460)
+                ),
+            ]
+        );
+        assert!(sc.note.unverified.is_empty());
+        // Changing the root hash breaks each cosignature.
+        let tampered = msg.replace("PJRZgssz", "PJRZgssy");
+        assert_ne!(tampered, msg);
+        for w in [&witnesses[0], &witnesses[2]] {
+            assert!(open_checkpoint(msg.as_bytes(), std::slice::from_ref(w), None).is_ok());
+            assert!(matches!(
+                open_checkpoint(tampered.as_bytes(), std::slice::from_ref(w), None),
+                Err(Error::Verification(_))
+            ));
+        }
+    }
+
+    /// A checkpoint cosigned by two Armored Witness devices on 2024-10-23,
+    /// from the transparency-dev/distributor README. The witnesses publish
+    /// type 0x01 vkeys (distributor `config/witnesses-prod.yaml`) but sign
+    /// type 0x04 cosignatures, so the keys are converted.
+    #[test]
+    fn interop_armored_witness() {
+        let msg = include_str!("../tests/data/witness/armored-witness-ci-3-checkpoint.txt");
+        let log = Verifier::from_vkey(
+            "transparency.dev-aw-ftlog-ci-3+3f689522+Aa1Eifq6rRC8qiK+bya07yV1fXyP156pEMsX7CFBC6gg",
+        )
+        .unwrap();
+        let published = [
+            "ArmoredWitness-weathered-rain+ea3d386d+AWLblKp5JuiyrgRh6ev2nNJ5XAd+sc/mM2D2HW/b4d5S",
+            "ArmoredWitness-floral-sky+504ec40f+AekCmTmKTTnQMNqIigkj7PFnhogawSJD23PJ8M8qLYDm",
+        ]
+        .map(|v| Verifier::from_vkey(v).unwrap());
+        // As published, the keys match no signature line.
+        assert!(open_checkpoint(msg.as_bytes(), &published, None).is_err());
+        let witnesses = published
+            .iter()
+            .map(|v| Verifier::new_cosignature(v.name(), *v.public_key()).unwrap());
+        let mut known = vec![log];
+        known.extend(witnesses);
+        let origin = "transparency.dev/armored-witness/firmware_transparency/ci/3";
+        let sc = open_checkpoint(msg.as_bytes(), &known, Some(origin)).unwrap();
+        assert_eq!(sc.checkpoint.size, 59);
+        // The distributor README shows these as 2024-10-23T16:48:23+01:00
+        // and 2024-10-23T16:48:19+01:00.
+        let times: Vec<_> = sc.note.verified.iter().map(|s| s.timestamp).collect();
+        assert_eq!(times, [None, Some(1729698503), Some(1729698499)]);
+    }
 }
