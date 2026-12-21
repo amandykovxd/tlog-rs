@@ -371,6 +371,10 @@ functions (including two doctests). CI runs fmt, clippy (`-D warnings`,
 with and without default features), tests on Ubuntu and macOS, the MSRV
 (1.89) tests, docs and `cargo-deny`.
 
+## Further reading
+
+* [Verifying witness cosignatures in Rust: C2SP checkpoints, quorums and the traps in between](docs/blog/2026-12-21-verifying-witness-cosignatures-in-rust.md)
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
