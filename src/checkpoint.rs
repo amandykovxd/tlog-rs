@@ -12,7 +12,7 @@
 
 use crate::error::{Error, Result};
 use crate::hash::Hash;
-use crate::note::{self, Note, Signer, Verifier};
+use crate::note::{self, Cosigner, Note, Signer, Verifier};
 use crate::proof::parse_decimal;
 
 /// An unsigned tree head.
@@ -82,6 +82,25 @@ impl Checkpoint {
 
     /// Signs the checkpoint, returning the full signed note.
     pub fn sign(&self, signers: &[&Signer]) -> Result<String> {
+        self.check_lines()?;
+        note::sign(&self.to_text(), signers)
+    }
+
+    /// Cosigns the checkpoint as `cosigner` at `timestamp` (seconds since
+    /// the Unix epoch, at most 2^63 - 1) and returns the signature line, to
+    /// be appended to the signed checkpoint note (C2SP `tlog-cosignature`).
+    ///
+    /// A cosignature states that the checkpoint is consistent with every
+    /// other checkpoint of this log that the cosigner has signed, and that
+    /// as of `timestamp` it is the largest one the cosigner has seen. This
+    /// function checks neither: a witness first verifies a consistency
+    /// proof from the last checkpoint it cosigned (C2SP `tlog-witness`).
+    pub fn cosign(&self, cosigner: &Cosigner, timestamp: u64) -> Result<String> {
+        self.check_lines()?;
+        cosigner.cosign_text(&self.to_text(), timestamp)
+    }
+
+    fn check_lines(&self) -> Result<()> {
         if self.origin.is_empty() || self.origin.contains('\n') {
             return Err(malformed("origin must be a single non-empty line"));
         }
@@ -92,7 +111,7 @@ impl Checkpoint {
         {
             return Err(malformed("extension lines must be non-empty single lines"));
         }
-        note::sign(&self.to_text(), signers)
+        Ok(())
     }
 }
 
@@ -172,6 +191,35 @@ mod tests {
         assert!(open_checkpoint(note.as_bytes(), &[s.verifier()], Some("other")).is_err());
         let other = Signer::from_seed("example.com/log", &[8; 32]).unwrap();
         assert!(open_checkpoint(note.as_bytes(), &[other.verifier()], None).is_err());
+    }
+
+    #[test]
+    fn cosign_and_open() {
+        let log = Signer::from_seed("example.com/log", &[7; 32]).unwrap();
+        let w1 = Cosigner::from_seed("witness.example/w1", &[1; 32]).unwrap();
+        let w2 = Cosigner::from_seed("witness.example/w2", &[2; 32]).unwrap();
+        let mut c = cp();
+        c.extensions = vec!["ext".into()];
+        let mut note = c.sign(&[&log]).unwrap();
+        note.push_str(&c.cosign(&w1, 1_700_000_000).unwrap());
+        note.push_str(&c.cosign(&w2, 1_700_000_005).unwrap());
+
+        // Cosignatures from keys that were not supplied are only reported.
+        let sc = open_checkpoint(note.as_bytes(), &[log.verifier()], None).unwrap();
+        assert_eq!(sc.checkpoint, c);
+        assert_eq!((sc.note.verified.len(), sc.note.unverified.len()), (1, 2));
+        let all = [log.verifier(), w1.verifier(), w2.verifier()];
+        let sc = open_checkpoint(note.as_bytes(), &all, None).unwrap();
+        let times: Vec<_> = sc.note.verified.iter().map(|s| s.timestamp).collect();
+        assert_eq!(times, [None, Some(1_700_000_000), Some(1_700_000_005)]);
+
+        // The cosignatures cover the extension lines.
+        let tampered = note.replace("\next\n", "\nexu\n");
+        assert!(open_checkpoint(tampered.as_bytes(), &[w1.verifier()], None).is_err());
+        let mut bad = cp();
+        bad.origin = "two\nlines".into();
+        assert!(bad.cosign(&w1, 1).is_err());
+        assert!(cp().cosign(&w1, 1 << 63).is_err());
     }
 
     /// A real checkpoint served by the Go checksum database

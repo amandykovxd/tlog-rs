@@ -150,6 +150,40 @@ fn parse_hash_and_key(rest: &str) -> Option<(u32, Vec<u8>)> {
     Some((hash, key))
 }
 
+fn random_seed() -> Result<[u8; 32]> {
+    let mut seed = [0u8; 32];
+    getrandom::fill(&mut seed)
+        .map_err(|e| Error::Io(std::io::Error::other(format!("getrandom: {e}"))))?;
+    Ok(seed)
+}
+
+/// Parses `PRIVATE+KEY+<name>+<hash>+<base64(type||seed)>` for one type.
+fn parse_skey(skey: &str, kind: SignatureType) -> Result<(&str, u32, [u8; 32])> {
+    let bad = || malformed("invalid signer key");
+    let rest = skey.strip_prefix("PRIVATE+KEY+").ok_or_else(bad)?;
+    let (name, rest) = rest.split_once('+').ok_or_else(bad)?;
+    let (hash, key) = parse_hash_and_key(rest).ok_or_else(bad)?;
+    if key.first() != Some(&kind.id()) {
+        return Err(malformed("unsupported signer key algorithm"));
+    }
+    let seed: [u8; 32] = key[1..].try_into().map_err(|_| bad())?;
+    Ok((name, hash, seed))
+}
+
+fn encode_skey(name: &str, hash: u32, kind: SignatureType, key: &SigningKey) -> String {
+    let mut b = vec![kind.id()];
+    b.extend_from_slice(key.as_bytes());
+    format!("PRIVATE+KEY+{name}+{hash:08x}+{}", STANDARD.encode(b))
+}
+
+fn push_signature_line(out: &mut String, name: &str, blob: &[u8]) {
+    out.push_str(SIG_PREFIX);
+    out.push_str(name);
+    out.push(' ');
+    out.push_str(&STANDARD.encode(blob));
+    out.push('\n');
+}
+
 /// A note verifier: a key name, signature type and Ed25519 public key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Verifier {
@@ -273,10 +307,7 @@ impl std::fmt::Debug for Signer {
 impl Signer {
     /// Generates a fresh key pair using the operating system's CSPRNG.
     pub fn generate(name: &str) -> Result<Signer> {
-        let mut seed = [0u8; 32];
-        getrandom::fill(&mut seed)
-            .map_err(|e| Error::Io(std::io::Error::other(format!("getrandom: {e}"))))?;
-        Signer::from_seed(name, &seed)
+        Signer::from_seed(name, &random_seed()?)
     }
 
     /// Builds a signer from a 32-byte Ed25519 seed.
@@ -295,14 +326,7 @@ impl Signer {
     /// Parses a signer key of the form
     /// `PRIVATE+KEY+<name>+<hash>+<base64(0x01||seed)>`.
     pub fn from_skey(skey: &str) -> Result<Signer> {
-        let bad = || malformed("invalid signer key");
-        let rest = skey.strip_prefix("PRIVATE+KEY+").ok_or_else(bad)?;
-        let (name, rest) = rest.split_once('+').ok_or_else(bad)?;
-        let (hash, key) = parse_hash_and_key(rest).ok_or_else(bad)?;
-        if key.first() != Some(&ALG_ED25519) {
-            return Err(malformed("unsupported signer key algorithm"));
-        }
-        let seed: [u8; 32] = key[1..].try_into().map_err(|_| bad())?;
+        let (name, hash, seed) = parse_skey(skey, SignatureType::Ed25519)?;
         let s = Signer::from_seed(name, &seed)?;
         if s.hash != hash {
             return Err(malformed("signer key hash does not match key"));
@@ -312,14 +336,7 @@ impl Signer {
 
     /// Encodes the private key as `PRIVATE+KEY+<name>+<hash>+<base64>`.
     pub fn to_skey(&self) -> String {
-        let mut b = vec![ALG_ED25519];
-        b.extend_from_slice(self.key.as_bytes());
-        format!(
-            "PRIVATE+KEY+{}+{:08x}+{}",
-            self.name,
-            self.hash,
-            STANDARD.encode(b)
-        )
+        encode_skey(&self.name, self.hash, SignatureType::Ed25519, &self.key)
     }
 
     /// The matching verifier.
@@ -340,6 +357,108 @@ impl Signer {
     /// The 32-bit key hash.
     pub fn key_hash(&self) -> u32 {
         self.hash
+    }
+}
+
+/// A cosigner (witness) key: a name and Ed25519 private key that makes
+/// timestamped checkpoint cosignatures (signature type `0x04`), see
+/// [`Checkpoint::cosign`](crate::checkpoint::Checkpoint::cosign).
+///
+/// The signed message does not include the cosigner name, so C2SP requires
+/// a separate key for every cosigner name.
+#[derive(Clone)]
+pub struct Cosigner {
+    name: String,
+    hash: u32,
+    key: SigningKey,
+}
+
+impl std::fmt::Debug for Cosigner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cosigner")
+            .field("name", &self.name)
+            .field("hash", &format_args!("{:08x}", self.hash))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cosigner {
+    /// Generates a fresh key pair using the operating system's CSPRNG.
+    pub fn generate(name: &str) -> Result<Cosigner> {
+        Cosigner::from_seed(name, &random_seed()?)
+    }
+
+    /// Builds a cosigner from a 32-byte Ed25519 seed.
+    pub fn from_seed(name: &str, seed: &[u8; 32]) -> Result<Cosigner> {
+        let kind = SignatureType::Ed25519Cosignature;
+        check_key_name(name, kind)?;
+        let key = SigningKey::from_bytes(seed);
+        Ok(Cosigner {
+            name: name.to_owned(),
+            hash: ed25519_key_hash(name, kind, &key.verifying_key()),
+            key,
+        })
+    }
+
+    /// Parses a cosigner key of the form
+    /// `PRIVATE+KEY+<name>+<hash>+<base64(0x04||seed)>`.
+    pub fn from_skey(skey: &str) -> Result<Cosigner> {
+        let (name, hash, seed) = parse_skey(skey, SignatureType::Ed25519Cosignature)?;
+        let c = Cosigner::from_seed(name, &seed)?;
+        if c.hash != hash {
+            return Err(malformed("signer key hash does not match key"));
+        }
+        Ok(c)
+    }
+
+    /// Encodes the private key as `PRIVATE+KEY+<name>+<hash>+<base64>`.
+    pub fn to_skey(&self) -> String {
+        encode_skey(
+            &self.name,
+            self.hash,
+            SignatureType::Ed25519Cosignature,
+            &self.key,
+        )
+    }
+
+    /// The matching verifier (type `0x04`).
+    pub fn verifier(&self) -> Verifier {
+        Verifier {
+            name: self.name.clone(),
+            hash: self.hash,
+            kind: SignatureType::Ed25519Cosignature,
+            key: self.key.verifying_key(),
+        }
+    }
+
+    /// The cosigner name.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The 32-bit key hash.
+    pub fn key_hash(&self) -> u32 {
+        self.hash
+    }
+
+    /// Returns the signature line of a cosignature over the note `text`
+    /// (a checkpoint body) made at `timestamp`.
+    pub(crate) fn cosign_text(&self, text: &str, timestamp: u64) -> Result<String> {
+        if !text.ends_with('\n') {
+            return Err(malformed("text must end with a newline"));
+        }
+        check_chars(text)?;
+        if timestamp > MAX_TIMESTAMP {
+            return Err(malformed("cosignature timestamp is above 2^63 - 1"));
+        }
+        let sig = self.key.sign(&cosigned_message(timestamp, text));
+        let mut blob = Vec::with_capacity(4 + 8 + 64);
+        blob.extend_from_slice(&self.hash.to_be_bytes());
+        blob.extend_from_slice(&timestamp.to_be_bytes());
+        blob.extend_from_slice(&sig.to_bytes());
+        let mut line = String::with_capacity(self.name.len() + 108);
+        push_signature_line(&mut line, &self.name, &blob);
+        Ok(line)
     }
 }
 
@@ -384,11 +503,7 @@ pub fn sign(text: &str, signers: &[&Signer]) -> Result<String> {
         let mut blob = Vec::with_capacity(68);
         blob.extend_from_slice(&s.hash.to_be_bytes());
         blob.extend_from_slice(&sig.to_bytes());
-        out.push_str(SIG_PREFIX);
-        out.push_str(&s.name);
-        out.push(' ');
-        out.push_str(&STANDARD.encode(blob));
-        out.push('\n');
+        push_signature_line(&mut out, &s.name, &blob);
     }
     Ok(out)
 }
@@ -766,5 +881,50 @@ mod tests {
             open(relabelled.as_bytes(), &[cosig]),
             Err(Error::Verification(_))
         ));
+    }
+
+    const W1_SKEY: &str =
+        "PRIVATE+KEY+witness.example/w1+141f260a+BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE";
+
+    #[test]
+    fn cosigner_reproduces_known_answers() {
+        let c = Cosigner::from_seed("witness.example/w1", &[4; 32]).unwrap();
+        assert_eq!(c.verifier().to_vkey(), W1_VKEY);
+        assert_eq!(c.to_skey(), W1_SKEY);
+        assert_eq!(
+            Cosigner::from_skey(W1_SKEY).unwrap().verifier(),
+            c.verifier()
+        );
+        let ext = format!("{SOFA}extension line\n");
+        for (text, ts, want) in [
+            (SOFA, 1679315147, W1_COSIG),
+            (&ext, 1679315147, W1_COSIG_EXT),
+            (SOFA, 0, W1_COSIG_T0),
+            (SOFA, (1 << 63) - 1, W1_COSIG_TMAX),
+        ] {
+            assert_eq!(c.cosign_text(text, ts).unwrap(), want);
+        }
+        assert!(c.cosign_text(SOFA, 1 << 63).is_err());
+        assert!(c.cosign_text("no newline", 1).is_err());
+        assert!(c.cosign_text("tab\there\n", 1).is_err());
+    }
+
+    #[test]
+    fn cosigner_and_signer_keys_differ() {
+        let c = Cosigner::from_seed("w", &[4; 32]).unwrap();
+        let s = Signer::from_seed("w", &[4; 32]).unwrap();
+        assert_ne!(c.key_hash(), s.key_hash());
+        assert!(Signer::from_skey(&c.to_skey()).is_err());
+        assert!(Cosigner::from_skey(&s.to_skey()).is_err());
+        assert!(Cosigner::from_skey(&W1_SKEY.replace("141f260a", "141f260b")).is_err());
+        assert!(Cosigner::from_seed(&"a".repeat(256), &[4; 32]).is_err());
+        // A generated key works and its Debug output hides the private key.
+        let g = Cosigner::generate("witness.example/w2").unwrap();
+        let line = g.cosign_text(SOFA, 1).unwrap();
+        let n = open(signed(SOFA, &[&line]).as_bytes(), &[g.verifier()]).unwrap();
+        assert_eq!(n.verified[0].timestamp, Some(1));
+        let skey = g.to_skey();
+        let secret = skey.rsplit('+').next().unwrap();
+        assert!(!format!("{g:?}").contains(secret));
     }
 }
