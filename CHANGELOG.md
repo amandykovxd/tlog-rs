@@ -32,3 +32,28 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `entries.dat`, and no longer keeps the offsets in memory. Logs without
   the file are upgraded on their first open. `Recovery` gained
   `discarded_index_bytes` and `rebuilt_index_slots`.
+- Witness cosignatures (C2SP `tlog-cosignature`, Ed25519, signature type
+  `0x04`): `note::open` and `checkpoint::open_checkpoint` verify them for
+  cosignature verifier keys (`Verifier::new_cosignature`, or a type
+  `0x04` vkey), and `NoteSignature::timestamp` reports when each was
+  made. `note::Cosigner` and `Checkpoint::cosign` make them.
+- `policy::Policy` and `policy::Quorum`: trusted logs plus a quorum of
+  witnesses (single witnesses and k-of-n groups, nested), parsed from
+  C2SP `tlog-policy` files or built in code. `Policy::open_checkpoint`
+  accepts a checkpoint only if one of the logs signed it and the verified
+  cosignatures satisfy the quorum.
+- `tlog verify` (checkpoint, inclusion, consistency): `--witness-key`
+  and `--witness-threshold`, or `--policy FILE`, to require witness
+  cosignatures. `verify checkpoint` prints who cosigned and when.
+- Interoperability tests with real witness-cosigned checkpoints (the age
+  keyserver's log and its published policy, and an Armored Witness
+  firmware log) and known-answer cosignature vectors computed with
+  Python's `cryptography` package.
+
+### Changed
+
+- `Verifier::from_vkey` also accepts cosignature keys (type `0x04`); use
+  `Verifier::signature_type` to tell them apart. `NoteSignature` has a
+  new `timestamp` field.
+- `tlog verify`: `--vkey-file` is optional when `--policy` is given, and
+  errors about a checkpoint name its file.
