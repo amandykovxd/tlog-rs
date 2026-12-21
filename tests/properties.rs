@@ -1,10 +1,13 @@
 //! Property tests: generated proofs equal an independent, naive
 //! transcription of the RFC 6962 definitions, always verify, and stop
-//! verifying under tampering.
+//! verifying under tampering; so do witness-cosigned checkpoints.
 
 use proptest::prelude::*;
 use tlog_rs::Log;
+use tlog_rs::checkpoint::Checkpoint;
 use tlog_rs::hash::{Hash, leaf_hash, node_hash};
+use tlog_rs::note::{Cosigner, Signer};
+use tlog_rs::policy::{Policy, Quorum};
 use tlog_rs::proof::{verify_consistency, verify_inclusion};
 use tlog_rs::storage::{FileStorage, MemoryStorage};
 
@@ -246,5 +249,40 @@ proptest! {
             prop_assert_eq!(mem.consistency_proof(m, n).unwrap(), file.consistency_proof(m, n).unwrap());
         }
         file.verify_storage().unwrap();
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    /// A checkpoint signed by the log and cosigned by the witness that the
+    /// policy requires verifies, and changing any one byte of it does not.
+    #[test]
+    fn cosigned_checkpoints_resist_tampering(
+        size in any::<u64>(),
+        root in any::<[u8; 32]>(),
+        extensions in prop::collection::vec("[a-z0-9]{1,12}", 0..3),
+        timestamp in 0..=i64::MAX as u64,
+        pos in any::<prop::sample::Index>(),
+        delta in 1u8..=255,
+    ) {
+        let log = Signer::from_seed("example.com/log", &[1; 32]).unwrap();
+        let witness = Cosigner::from_seed("witness.example/w", &[2; 32]).unwrap();
+        let policy = Policy::new(vec![log.verifier()], Quorum::Witness(witness.verifier())).unwrap();
+        let cp = Checkpoint {
+            origin: "example.com/log".into(),
+            size,
+            root: Hash(root),
+            extensions,
+        };
+        let note = cp.sign(&[&log]).unwrap() + &cp.cosign(&witness, timestamp).unwrap();
+        let sc = policy.open_checkpoint(note.as_bytes(), None).unwrap();
+        prop_assert_eq!(&sc.checkpoint, &cp);
+        prop_assert_eq!(sc.note.verified[1].timestamp, Some(timestamp));
+
+        let mut bad = note.into_bytes();
+        let i = pos.index(bad.len());
+        bad[i] ^= delta;
+        prop_assert!(policy.open_checkpoint(&bad, None).is_err());
     }
 }
