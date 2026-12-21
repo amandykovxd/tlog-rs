@@ -36,6 +36,13 @@ fn s(p: &Path) -> &str {
     p.to_str().unwrap()
 }
 
+/// Runs `tlog` and returns its stderr, asserting that it failed.
+fn fails(args: &[&str]) -> String {
+    let o = tlog(args, None);
+    assert!(!o.status.success(), "tlog {args:?} succeeded");
+    String::from_utf8(o.stderr).unwrap()
+}
+
 #[test]
 fn full_workflow() {
     let t = tempfile::tempdir().unwrap();
@@ -224,5 +231,188 @@ fn sigkill_during_append_is_all_or_nothing() {
     assert!(
         completed > 0,
         "no append ever completed; the test proved nothing"
+    );
+}
+
+const WITNESS_DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/witness");
+const KEYSERVER_LOG: &str =
+    "keyserver.geomys.org+16b31509+ARLJ+pmTj78HzTeBj04V+LVfB+GFAQyrg54CRIju7Nn8";
+const KEYSERVER_WITNESSES: [&str; 3] = [
+    "transparency.dev/DEV:witness-little-garden+d8042a87+BCtusOxINQNUTN5Oj8HObRkh2yHf/MwYaGX4CPdiVEPM",
+    "witness.stagemole.eu+67f7aea0+BEqSG3yu9YrmcM3BHvQYTxwFj3uSWakQepafafpUqklv",
+    "witness.navigli.sunlight.geomys.org+a3e00fe2+BNy/co4C1Hn1p+INwJrfUlgz7W55dSZReusH/GhUhJ/G",
+];
+
+/// Real cosigned checkpoints (see `tests/data/witness/README.md`).
+#[test]
+fn verify_real_witness_cosignatures() {
+    let t = tempfile::tempdir().unwrap();
+    let policy = format!("{WITNESS_DATA}/keyserver.geomys.org-policy.txt");
+    let cp = format!("{WITNESS_DATA}/keyserver.geomys.org-checkpoint.txt");
+    let cosigned = "ok: checkpoint for keyserver.geomys.org at size 87, \
+                    root PJRZgsszG57OUlQNR9MbZwOTAHJiDSuXeGfMp6F5O2Y=\n\
+                    cosigned by witness.navigli.sunlight.geomys.org at 2026-12-21T12:17:40Z\n\
+                    cosigned by transparency.dev/DEV:witness-little-garden at 2026-12-21T12:17:40Z\n";
+    assert_eq!(
+        ok(&["verify", "checkpoint", "--policy", &policy, &cp], None),
+        cosigned
+    );
+
+    // The same quorum (two of three) from the command line.
+    let vkey = t.path().join("log.vkey");
+    fs::write(&vkey, format!("{KEYSERVER_LOG}\n")).unwrap();
+    let mut args = vec!["verify", "checkpoint", "--vkey-file", s(&vkey), &cp];
+    for w in KEYSERVER_WITNESSES {
+        args.extend(["--witness-key", w]);
+    }
+    // By default all three must cosign, and one did not.
+    assert!(fails(&args).contains("witness cosignatures do not satisfy the policy"));
+    let two = [&args[..], &["--witness-threshold", "2"]].concat();
+    assert_eq!(ok(&two, None), cosigned);
+    let four = [&args[..], &["--witness-threshold", "4"]].concat();
+    assert!(fails(&four).contains("--witness-threshold must be between 1 and 3"));
+
+    // Without the log line, the policy needs the log key from --vkey-file.
+    let witnesses_only = t.path().join("witnesses-only.txt");
+    let text = fs::read_to_string(&policy).unwrap();
+    let text: String = text
+        .lines()
+        .filter(|l| !l.starts_with("log "))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    fs::write(&witnesses_only, text).unwrap();
+    let args = ["verify", "checkpoint", "--policy", s(&witnesses_only), &cp];
+    assert!(fails(&args).contains("the policy lists no logs"));
+    let with_log = [&args[..], &["--vkey-file", s(&vkey)]].concat();
+    assert_eq!(ok(&with_log, None), cosigned);
+
+    // Witness keys are not log keys.
+    let witness_vkey = t.path().join("witness.vkey");
+    fs::write(&witness_vkey, KEYSERVER_WITNESSES[0]).unwrap();
+    let args = ["verify", "checkpoint", "--vkey-file", s(&witness_vkey), &cp];
+    assert!(fails(&args).contains("not an Ed25519 log key"));
+
+    // The Armored Witness devices publish type 0x01 keys, which
+    // --witness-key converts.
+    let aw_vkey = t.path().join("aw.vkey");
+    fs::write(
+        &aw_vkey,
+        "transparency.dev-aw-ftlog-ci-3+3f689522+Aa1Eifq6rRC8qiK+bya07yV1fXyP156pEMsX7CFBC6gg\n",
+    )
+    .unwrap();
+    let aw_cp = format!("{WITNESS_DATA}/armored-witness-ci-3-checkpoint.txt");
+    let out = ok(
+        &[
+            "verify",
+            "checkpoint",
+            "--vkey-file",
+            s(&aw_vkey),
+            "--origin",
+            "transparency.dev/armored-witness/firmware_transparency/ci/3",
+            "--witness-key",
+            "ArmoredWitness-weathered-rain+ea3d386d+AWLblKp5JuiyrgRh6ev2nNJ5XAd+sc/mM2D2HW/b4d5S",
+            "--witness-key",
+            "ArmoredWitness-floral-sky+504ec40f+AekCmTmKTTnQMNqIigkj7PFnhogawSJD23PJ8M8qLYDm",
+            &aw_cp,
+        ],
+        None,
+    );
+    assert!(out.ends_with(
+        "cosigned by ArmoredWitness-weathered-rain at 2024-10-23T15:48:23Z\n\
+         cosigned by ArmoredWitness-floral-sky at 2024-10-23T15:48:19Z\n"
+    ));
+}
+
+/// A checkpoint of a log made with `tlog`, cosigned with the library,
+/// verified with `tlog verify ... --witness-key`.
+#[test]
+fn witness_cosigned_proofs() {
+    use tlog_rs::checkpoint::Checkpoint;
+    use tlog_rs::note::Cosigner;
+
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("log");
+    let d = s(&dir);
+    ok(&["init", d, "--origin", "example.com/witnessed"], None);
+    let vkey = dir.join("verifier.key");
+    let witness = Cosigner::from_seed("witness.example/w", &[42; 32]).unwrap();
+    let witness_vkey = witness.verifier().to_vkey();
+
+    let mut heads = Vec::new();
+    for (i, entry) in [&b"one\ntwo\n"[..], b"three\n"].into_iter().enumerate() {
+        ok(&["append", d, "--lines"], Some(entry));
+        let note = ok(&["head", d], None);
+        let body = format!("{}\n", note.split_once("\n\n").unwrap().0);
+        let cp = Checkpoint::parse(&body).unwrap();
+        let unwitnessed = t.path().join(format!("head{i}"));
+        fs::write(&unwitnessed, &note).unwrap();
+        let cosigned = t.path().join(format!("head{i}-cosigned"));
+        fs::write(
+            &cosigned,
+            note + &cp.cosign(&witness, 1_800_000_000 + i as u64).unwrap(),
+        )
+        .unwrap();
+        heads.push((unwitnessed, cosigned));
+    }
+    let proof = t.path().join("proof");
+    fs::write(&proof, ok(&["prove-inclusion", d, "2"], None)).unwrap();
+    let entry = t.path().join("entry");
+    fs::write(&entry, "three").unwrap();
+    let inclusion = |cp: &Path| {
+        let args = [
+            "verify",
+            "inclusion",
+            "--vkey-file",
+            s(&vkey),
+            "--witness-key",
+            &witness_vkey,
+            "--checkpoint",
+            s(cp),
+            "--proof",
+            s(&proof),
+            s(&entry),
+        ];
+        tlog(&args, None)
+    };
+    assert!(inclusion(&heads[1].1).status.success());
+    assert!(!inclusion(&heads[1].0).status.success());
+
+    let cons = t.path().join("cons");
+    fs::write(&cons, ok(&["prove-consistency", d, "2"], None)).unwrap();
+    let consistency = |old: &Path, new: &Path| {
+        let args = [
+            "verify",
+            "consistency",
+            "--vkey-file",
+            s(&vkey),
+            "--witness-key",
+            &witness_vkey,
+            "--old",
+            s(old),
+            "--new",
+            s(new),
+            "--proof",
+            s(&cons),
+        ];
+        tlog(&args, None)
+    };
+    assert!(consistency(&heads[0].1, &heads[1].1).status.success());
+    assert!(!consistency(&heads[0].1, &heads[1].0).status.success());
+
+    let out = ok(
+        &[
+            "verify",
+            "checkpoint",
+            "--vkey-file",
+            s(&vkey),
+            "--witness-key",
+            &witness_vkey,
+            s(&heads[1].1),
+        ],
+        None,
+    );
+    assert!(
+        out.ends_with("cosigned by witness.example/w at 2027-01-15T08:00:01Z\n"),
+        "{out}"
     );
 }

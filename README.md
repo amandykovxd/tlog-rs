@@ -3,9 +3,9 @@
 [![CI](https://github.com/amandykovxd/tlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/amandykovxd/tlog-rs/actions/workflows/ci.yml)
 
 A small, single-node **transparency log** in Rust: an append-only Merkle
-tree with RFC 6962 hashing, inclusion and consistency proofs, and
+tree with RFC 6962 hashing, inclusion and consistency proofs,
 Ed25519-signed checkpoints in the C2SP format (the format the Go checksum database
-serves).
+serves), and verification of witness cosignatures on those checkpoints.
 
 It is a learning-scale implementation, written to understand (and show)
 how the pieces of a transparency log fit together: the tree arithmetic,
@@ -36,16 +36,19 @@ and the Go module checksum database rely on.
 | Inclusion proof verification | done | RFC 9162 §2.1.3.2 |
 | Consistency proof generation | done | RFC 6962 §2.1.2 `PROOF`/`SUBPROOF` |
 | Consistency proof verification | done | RFC 9162 §2.1.4.2 |
-| Signed notes (Ed25519 only) | done | C2SP `signed-note` |
+| Signed notes (Ed25519) | done | C2SP `signed-note` |
 | Checkpoints | done | C2SP `tlog-checkpoint` |
+| Witness cosignatures: verifying and making them (Ed25519, type `0x04`) | done | C2SP `tlog-cosignature` |
+| Witness policies: logs plus a k-of-n quorum of witnesses, policy files | done | C2SP `tlog-policy` |
 | In-memory storage | done | |
 | Crash-safe file storage | done | own format, see [storage](#storage) |
 | CLI (`tlog`) | done | |
 | HTTP server | **not implemented** (planned, see issues) | |
 | RFC 9162 wire formats (TLS structs, `get-sth` JSON, SCTs) | **not implemented** | |
 | C2SP `tlog-tiles` (static tile API) | **not implemented** | |
-| Witness cosignatures (`tlog-cosignature`) | **not implemented** | |
-| Non-Ed25519 note signatures | **not implemented** (they are reported as unverified, as the spec requires) | |
+| Running a witness (consistency checks, state, the `tlog-witness` HTTP API) | **not implemented** | C2SP `tlog-witness` |
+| ML-DSA-44 cosignatures (type `0x06`), subtree cosignatures | **not implemented** | C2SP `tlog-cosignature` |
+| Other note signature types (ECDSA, RFC 6962 tree heads) | **not implemented** (they are reported as unverified, as the spec requires) | |
 
 ### Compatibility, measured rather than claimed
 
@@ -60,6 +63,15 @@ and the Go module checksum database rely on.
   vectors byte for byte, and a real checkpoint fetched from
   `sum.golang.org` verifies with the public key embedded in the Go
   toolchain (`src/checkpoint.rs`, test `interop_sum_golang_org`).
+* **Witness cosignatures** verify on two real checkpoints cosigned by
+  witnesses this project does not run (`tests/data/witness/`): one from
+  the age keyserver's log (`keyserver.geomys.org`), checked against the
+  C2SP policy its client ships (two of three witnesses), and one from an
+  Armored Witness firmware log. Neither C2SP nor the Go and sigsum
+  implementations publish cosignature test vectors with known keys, so
+  the known-answer vectors in `src/note.rs` were computed independently
+  with Python's `cryptography` package; the signed message also matches
+  the C2SP example and sigsum-go's `TestToCosignedData` vector.
 
 ## Design
 
@@ -179,10 +191,35 @@ $ tlog check mylog
 ok: 4 entries, root 6HK/IqrhL7vcQZyaa0LuMJQ1OdCMXeEperxPhH08FkQ=
 ```
 
+The `verify` commands can also require witness cosignatures, either with
+`--witness-key VKEY` (repeatable; `--witness-threshold N` asks for N of
+them instead of all) or with a C2SP `tlog-policy` file (`--policy`).
+With the real cosigned checkpoint in `tests/data/witness/`, whose policy
+asks for two of three witnesses (again output from a real run):
+
+```console
+$ cd tests/data/witness
+$ tlog verify checkpoint --policy keyserver.geomys.org-policy.txt keyserver.geomys.org-checkpoint.txt
+ok: checkpoint for keyserver.geomys.org at size 87, root PJRZgsszG57OUlQNR9MbZwOTAHJiDSuXeGfMp6F5O2Y=
+cosigned by witness.navigli.sunlight.geomys.org at 2026-12-21T12:17:40Z
+cosigned by transparency.dev/DEV:witness-little-garden at 2026-12-21T12:17:40Z
+$ tlog verify checkpoint --policy <(sed 's/public 2/public all/' keyserver.geomys.org-policy.txt) keyserver.geomys.org-checkpoint.txt
+tlog: keyserver.geomys.org-checkpoint.txt: verification failed: witness cosignatures do not satisfy the policy (verified: witness.navigli.sunlight.geomys.org, transparency.dev/DEV:witness-little-garden)
+(exit status 1)
+$ tlog verify checkpoint --vkey-file <(echo keyserver.geomys.org+16b31509+ARLJ+pmTj78HzTeBj04V+LVfB+GFAQyrg54CRIju7Nn8) --witness-key witness.navigli.sunlight.geomys.org+a3e00fe2+BNy/co4C1Hn1p+INwJrfUlgz7W55dSZReusH/GhUhJ/G keyserver.geomys.org-checkpoint.txt
+ok: checkpoint for keyserver.geomys.org at size 87, root PJRZgsszG57OUlQNR9MbZwOTAHJiDSuXeGfMp6F5O2Y=
+cosigned by witness.navigli.sunlight.geomys.org at 2026-12-21T12:17:40Z
+```
+
+The CLI does not cosign; the library does (below).
+
 ### Library
 
 ```rust
-use tlog_rs::{Log, hash::leaf_hash, note::Signer, storage::FileStorage};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tlog_rs::{Log, hash::leaf_hash, storage::FileStorage};
+use tlog_rs::note::{Cosigner, Signer};
+use tlog_rs::policy::{Policy, Quorum};
 
 let mut log = Log::new(FileStorage::create("my-log")?);
 log.append_batch(&[b"alpha".as_slice(), b"bravo", b"charlie"])?;
@@ -192,7 +229,19 @@ let proof = log.inclusion_proof(1, log.size())?;
 proof.verify(&leaf_hash(b"bravo"), &root)?;
 
 let signer = Signer::generate("example.com/mylog")?;
-let note = log.checkpoint(signer.name())?.sign(&[&signer])?;
+let checkpoint = log.checkpoint(signer.name())?;
+let note = checkpoint.sign(&[&signer])?;
+
+// A witness that has checked this checkpoint is consistent with the last
+// one it cosigned (not shown) adds its cosignature.
+let witness = Cosigner::generate("witness.example/w1")?;
+let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+let cosigned = note + &checkpoint.cosign(&witness, now)?;
+
+// Clients that require the cosignature. Policies can also ask for k of n
+// witnesses (Quorum::at_least) or come from a C2SP tlog-policy file.
+let policy = Policy::new(vec![signer.verifier()], Quorum::Witness(witness.verifier()))?;
+let verified = policy.open_checkpoint(cosigned.as_bytes(), None)?.checkpoint;
 ```
 
 The default feature is `cli`; use `default-features = false` for the
@@ -229,11 +278,20 @@ signature.
 
 **What it does not give you.**
 
-* **Split-view detection needs gossip or witnesses.** The log signs
+* **Split-view protection needs witnesses (or gossip).** The log signs
   whatever it likes; a malicious operator can show different, internally
-  consistent trees to different clients. Detecting this requires clients
-  to compare checkpoints, or independent witnesses that cosign them
-  (C2SP `tlog-witness`), neither of which is implemented here.
+  consistent trees to different clients. Clients can require cosignatures
+  from independent witnesses (`--witness-key`, `--policy`,
+  `tlog_rs::policy`): an honest witness only cosigns a checkpoint that is
+  consistent with the last one it cosigned for that log, so a split view
+  then needs enough witnesses to misbehave as well. This project only
+  verifies and makes cosignatures; it does not run a witness or submit
+  checkpoints to one (C2SP `tlog-witness`), so a log built with it needs
+  external witnesses and something that collects their cosignatures.
+* **Cosignature timestamps are not checked.** They are reported (and
+  printed by `tlog verify checkpoint`), but an old cosigned checkpoint
+  still verifies; a client that wants fresh checkpoints must compare the
+  timestamps with its clock itself.
 * **Key compromise.** Whoever holds `signing.key` can sign any history.
   `tlog init` writes the key next to the log with mode `0600` for
   convenience; real deployments keep it elsewhere (`--key-file`), ideally
@@ -273,6 +331,10 @@ signature.
   no-op there.
 * No HTTP server, no log pruning, no tiles, no RFC 9162 wire formats, no
   SCTs.
+* Witness cosignatures are Ed25519 only. C2SP recommends ML-DSA-44
+  (type `0x06`) for new witnesses, and only ML-DSA-44 can make subtree
+  cosignatures; neither is implemented. A policy file that lists an
+  ML-DSA-44 witness is rejected rather than half understood.
 * No fuzzing and no benchmarks yet (see issues), so there are no
   performance numbers in this README.
 
@@ -283,7 +345,7 @@ single-node implementation of the same core ideas.
 
 | | tlog-rs | [Trillian](https://github.com/google/trillian) | [Tessera](https://github.com/transparency-dev/tessera) | [Sigsum](https://www.sigsum.org/) |
 |---|---|---|---|---|
-| What it is | library + CLI, no witnessing | general-purpose log server (gRPC); historically the backend of Google's CT logs | library for building tile-based ("static") logs | a minimal log design in which witness cosigning is central |
+| What it is | library + CLI; verifies witness cosignatures but runs no witness | general-purpose log server (gRPC); historically the backend of Google's CT logs | library for building tile-based ("static") logs | a minimal log design in which witness cosigning is central |
 | Scale | one process, one machine, local files | distributed, database-backed | designed for large public logs on cloud or POSIX storage | public service |
 | Production use | none | yes | yes | yes |
 
@@ -298,14 +360,14 @@ cargo test --all-features
 
 | suite | what it checks |
 |---|---|
-| unit tests (`src/`) | hashing, tree arithmetic, text formats, Go `note` vectors, a real `sum.golang.org` checkpoint |
+| unit tests (`src/`) | hashing, tree arithmetic, text formats, Go `note` vectors, a real `sum.golang.org` checkpoint; cosignature known-answer vectors, real witness-cosigned checkpoints, `tlog-policy` parsing (the spec's example and a real policy) |
 | `tests/vectors.rs` | all 196 transparency-dev/merkle probes; RFC 6962 reference roots and node hashes; generated proofs byte-identical to reference proofs |
-| `tests/properties.rs` | proptest: roots/proofs equal a naive transcription of RFC 6962; every proof verifies; bit flips, truncation, extension, wrong leaf/index/root and forked histories fail; batching does not change the tree; file and memory backends agree across reopen |
+| `tests/properties.rs` | proptest: roots/proofs equal a naive transcription of RFC 6962; every proof verifies; bit flips, truncation, extension, wrong leaf/index/root and forked histories fail; batching does not change the tree; file and memory backends agree across reopen; any one-byte change to a cosigned checkpoint fails the policy |
 | `tests/recovery.rs` | every torn prefix of an uncommitted append is discarded; zero-filled tails; stale `HEAD.tmp`; corruption of committed data is reported, not repaired; `index.dat` truncated at every byte, with a damaged header or slot, or missing (older logs) is rebuilt or reported, never trusted; locking |
-| `tests/cli.rs` | end-to-end CLI workflow; SIGKILL during `tlog append` leaves whole batches only |
+| `tests/cli.rs` | end-to-end CLI workflow; SIGKILL during `tlog append` leaves whole batches only; `--witness-key`, `--witness-threshold` and `--policy` against real cosigned checkpoints and a cosigned local log |
 
-At the time of writing `cargo test --all-features` runs 61 test
-functions (including one doctest). CI runs fmt, clippy (`-D warnings`,
+At the time of writing `cargo test --all-features` runs 84 test
+functions (including two doctests). CI runs fmt, clippy (`-D warnings`,
 with and without default features), tests on Ubuntu and macOS, the MSRV
 (1.89) tests, docs and `cargo-deny`.
 
@@ -313,4 +375,6 @@ with and without default features), tests on Ubuntu and macOS, the MSRV
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option. Test vectors under
-`tests/data/transparency-dev/` are Apache-2.0 (see the README there).
+`tests/data/transparency-dev/` are Apache-2.0 (see the README there);
+the files under `tests/data/witness/` list their sources and licenses in
+the README there.

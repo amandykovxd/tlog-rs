@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
-use tlog_rs::checkpoint::open_checkpoint;
+use tlog_rs::checkpoint::SignedCheckpoint;
 use tlog_rs::hash::leaf_hash;
-use tlog_rs::note::{Signer, Verifier};
+use tlog_rs::note::{SignatureType, Signer, Verifier};
+use tlog_rs::policy::{Policy, Quorum};
 use tlog_rs::proof::{ConsistencyProof, InclusionProof};
 use tlog_rs::storage::FileStorage;
 use tlog_rs::{Error, Log};
@@ -107,11 +108,29 @@ struct KeyFile {
 #[derive(Args)]
 struct VerifierArg {
     /// File containing the log's verifier key (`name+hash+base64`).
-    #[arg(long)]
-    vkey_file: PathBuf,
-    /// Expected checkpoint origin [default: the verifier key's name].
+    #[arg(long, value_name = "FILE", required_unless_present = "policy")]
+    vkey_file: Option<PathBuf>,
+    /// Expected checkpoint origin [default: the verifier key's name; with
+    /// only --policy, the name of the log key that signed the checkpoint].
     #[arg(long)]
     origin: Option<String>,
+    /// Require a cosignature from this witness. VKEY is a witness verifier
+    /// key (`name+hash+base64`, signature type 0x04; Ed25519 type 0x01
+    /// keys are converted). Repeat for several witnesses.
+    #[arg(long = "witness-key", value_name = "VKEY", conflicts_with = "policy")]
+    witness_keys: Vec<String>,
+    /// How many of the --witness-key witnesses must cosign [default: all].
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "witness_keys",
+        conflicts_with = "policy"
+    )]
+    witness_threshold: Option<usize>,
+    /// C2SP tlog-policy file: the logs to trust and the witness
+    /// cosignatures their checkpoints need. Combines with --vkey-file.
+    #[arg(long, value_name = "FILE")]
+    policy: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -200,15 +219,102 @@ fn load_signer(dir: &Path, key: &KeyFile) -> CliResult<Signer> {
     Ok(Signer::from_skey(s.trim())?)
 }
 
-fn load_verifier(v: &VerifierArg) -> CliResult<(Verifier, String)> {
-    let s =
-        fs::read_to_string(&v.vkey_file).map_err(|e| format!("{}: {e}", v.vkey_file.display()))?;
-    let verifier = Verifier::from_vkey(s.trim())?;
-    let origin = v
-        .origin
-        .clone()
-        .unwrap_or_else(|| verifier.name().to_owned());
-    Ok((verifier, origin))
+/// Parses a --witness-key value. Some witnesses (such as the Armored
+/// Witness) publish Ed25519 vkeys of type 0x01 for their cosignature keys;
+/// those are converted, as the Go `transparency-dev/formats` package does.
+fn witness_key(vkey: &str) -> CliResult<Verifier> {
+    let v = Verifier::from_vkey(vkey).map_err(|e| format!("--witness-key {vkey}: {e}"))?;
+    Ok(match v.signature_type() {
+        SignatureType::Ed25519 => Verifier::new_cosignature(v.name(), *v.public_key())?,
+        _ => v,
+    })
+}
+
+/// A policy built from the command line, and the expected origin.
+struct Checker {
+    policy: Policy,
+    origin: Option<String>,
+}
+
+impl Checker {
+    fn load(v: &VerifierArg) -> CliResult<Checker> {
+        let mut logs = Vec::new();
+        let mut origin = v.origin.clone();
+        if let Some(path) = &v.vkey_file {
+            let s = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let log =
+                Verifier::from_vkey(s.trim()).map_err(|e| format!("{}: {e}", path.display()))?;
+            if log.signature_type() != SignatureType::Ed25519 {
+                return Err(format!(
+                    "{}: not an Ed25519 log key (pass witness keys with --witness-key)",
+                    path.display()
+                )
+                .into());
+            }
+            origin.get_or_insert_with(|| log.name().to_owned());
+            logs.push(log);
+        }
+        let quorum = if let Some(path) = &v.policy {
+            let p = Policy::parse(fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?)
+                .map_err(|e| format!("{}: {e}", path.display()))?;
+            for log in p.logs() {
+                if !logs.contains(log) {
+                    logs.push(log.clone());
+                }
+            }
+            p.quorum().clone()
+        } else if v.witness_keys.is_empty() {
+            Quorum::None
+        } else {
+            let witnesses = v
+                .witness_keys
+                .iter()
+                .map(|k| witness_key(k))
+                .collect::<CliResult<Vec<_>>>()?;
+            let n = witnesses.len();
+            let k = v.witness_threshold.unwrap_or(n);
+            if !(1..=n).contains(&k) {
+                return Err(format!("--witness-threshold must be between 1 and {n}").into());
+            }
+            Quorum::at_least(k, witnesses)
+        };
+        if logs.is_empty() {
+            return Err("the policy lists no logs; pass the log's key with --vkey-file".into());
+        }
+        Ok(Checker {
+            policy: Policy::new(logs, quorum)?,
+            origin,
+        })
+    }
+
+    /// Reads and verifies a signed checkpoint file.
+    fn open(&self, path: &Path) -> CliResult<SignedCheckpoint> {
+        let msg = read_text(path)?;
+        self.policy
+            .open_checkpoint(msg.as_bytes(), self.origin.as_deref())
+            .map_err(|e| format!("{}: {e}", path.display()).into())
+    }
+}
+
+/// Formats seconds since the Unix epoch in UTC, e.g. `2024-10-23T15:48:23Z`.
+fn utc(ts: u64) -> String {
+    let (days, secs) = (ts / 86400, ts % 86400);
+    // Howard Hinnant's civil_from_days, for days since 1970-01-01.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z % 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 fn open_log(dir: &Path) -> CliResult<Log<FileStorage>> {
@@ -314,15 +420,18 @@ fn run(cli: Cli) -> CliResult {
 fn verify(cmd: VerifyCmd) -> CliResult {
     match cmd {
         VerifyCmd::Checkpoint { v, checkpoint } => {
-            let (verifier, origin) = load_verifier(&v)?;
-            let msg = read_text(&checkpoint)?;
-            let sc = open_checkpoint(msg.as_bytes(), &[verifier], Some(&origin))?;
+            let sc = Checker::load(&v)?.open(&checkpoint)?;
             println!(
                 "ok: checkpoint for {} at size {}, root {}",
                 sc.checkpoint.origin,
                 sc.checkpoint.size,
                 sc.checkpoint.root.to_base64()
             );
+            for s in &sc.note.verified {
+                if let Some(ts) = s.timestamp {
+                    println!("cosigned by {} at {}", s.name, utc(ts));
+                }
+            }
         }
         VerifyCmd::Inclusion {
             v,
@@ -330,13 +439,7 @@ fn verify(cmd: VerifyCmd) -> CliResult {
             proof,
             entry,
         } => {
-            let (verifier, origin) = load_verifier(&v)?;
-            let cp = open_checkpoint(
-                read_text(&checkpoint)?.as_bytes(),
-                &[verifier],
-                Some(&origin),
-            )?
-            .checkpoint;
+            let cp = Checker::load(&v)?.open(&checkpoint)?.checkpoint;
             let p = InclusionProof::from_text(&read_text(&proof)?)?;
             if p.size != cp.size {
                 return Err(Error::Verification(format!(
@@ -353,10 +456,16 @@ fn verify(cmd: VerifyCmd) -> CliResult {
             );
         }
         VerifyCmd::Consistency { v, old, new, proof } => {
-            let (verifier, origin) = load_verifier(&v)?;
-            let vs = [verifier];
-            let old = open_checkpoint(read_text(&old)?.as_bytes(), &vs, Some(&origin))?.checkpoint;
-            let new = open_checkpoint(read_text(&new)?.as_bytes(), &vs, Some(&origin))?.checkpoint;
+            let checker = Checker::load(&v)?;
+            let old = checker.open(&old)?.checkpoint;
+            let new = checker.open(&new)?.checkpoint;
+            if old.origin != new.origin {
+                return Err(Error::Verification(format!(
+                    "checkpoints are from different logs: {} and {}",
+                    old.origin, new.origin
+                ))
+                .into());
+            }
             let p = ConsistencyProof::from_text(&read_text(&proof)?)?;
             if p.old != old.size || p.new != new.size {
                 return Err(Error::Verification(format!(
@@ -373,4 +482,25 @@ fn verify(cmd: VerifyCmd) -> CliResult {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc;
+
+    /// Expected values from Python's `datetime`.
+    #[test]
+    fn utc_times() {
+        for (ts, want) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"),
+            (1_729_698_503, "2024-10-23T15:48:23Z"),
+            (4_107_455_999, "2100-02-27T23:59:59Z"),
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+            (253_402_300_799, "9999-12-31T23:59:59Z"),
+            ((1 << 63) - 1, "292277026596-12-04T15:30:07Z"),
+        ] {
+            assert_eq!(utc(ts), want);
+        }
+    }
 }

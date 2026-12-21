@@ -6,6 +6,9 @@
 //!   recursive definitions and verified with the RFC 9162 algorithms.
 //! * Tree heads are emitted as C2SP `tlog-checkpoint` bodies signed as
 //!   C2SP `signed-note`s with Ed25519.
+//! * Witness cosignatures (C2SP `tlog-cosignature`) can be made and
+//!   verified, and required with a C2SP `tlog-policy` quorum
+//!   ([`policy::Policy`]).
 //! * Storage is pluggable: [`storage::MemoryStorage`] or the crash-safe
 //!   [`storage::FileStorage`].
 //!
@@ -37,6 +40,7 @@ mod error;
 pub mod hash;
 mod log;
 pub mod note;
+pub mod policy;
 pub mod proof;
 pub mod storage;
 pub mod tree;
