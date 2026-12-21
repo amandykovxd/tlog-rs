@@ -526,7 +526,8 @@ fn check_chars(s: &str) -> Result<()> {
 /// Cosignature keys (type `0x04`) verify `cosignature/v1` signatures over
 /// the note text. C2SP defines those only for checkpoints, so open
 /// cosigned notes with [`crate::checkpoint::open_checkpoint`], which also
-/// parses the text.
+/// parses the text, or with [`crate::policy::Policy::open_checkpoint`] to
+/// require a quorum of witnesses.
 pub fn open(msg: &[u8], known: &[Verifier]) -> Result<Note> {
     let msg = std::str::from_utf8(msg).map_err(|_| malformed("not UTF-8"))?;
     check_chars(msg)?;
