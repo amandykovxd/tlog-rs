@@ -12,6 +12,9 @@ cargo test --all-features
 cargo test --no-default-features      # library only
 ```
 
+If you changed the tile layout or the export, also run the
+[conformance tests](README.md#testing), which need Go.
+
 ## Ground rules
 
 - `#![forbid(unsafe_code)]` stays.

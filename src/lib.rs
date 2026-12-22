@@ -9,6 +9,8 @@
 //! * Witness cosignatures (C2SP `tlog-cosignature`) can be made and
 //!   verified, and required with a C2SP `tlog-policy` quorum
 //!   ([`policy::Policy`]).
+//! * A log can be exported as static files in the C2SP `tlog-tiles` layout,
+//!   and such a directory can be verified against a checkpoint ([`tiles`]).
 //! * Storage is pluggable: [`storage::MemoryStorage`] or the crash-safe
 //!   [`storage::FileStorage`].
 //!
