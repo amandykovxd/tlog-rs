@@ -1,12 +1,18 @@
-//! Tests of the C2SP `tlog-tiles` layout.
+//! Tests of the C2SP `tlog-tiles` layout and of reading it back.
 
 use std::fs;
+use std::path::{Path, PathBuf};
+use std::slice;
 
+use tlog_rs::checkpoint::{Checkpoint, open_checkpoint};
 use tlog_rs::hash::{Hash, leaf_hash, node_hash};
-use tlog_rs::storage::{FileStorage, MemoryStorage};
-use tlog_rs::tiles::{MAX_BUNDLE_ENTRY_SIZE, Tile, TileKind};
+use tlog_rs::note::Verifier;
+use tlog_rs::storage::{FileStorage, MemoryStorage, Storage};
+use tlog_rs::tiles::{
+    MAX_BUNDLE_ENTRY_SIZE, Tile, TileKind, TileReader, Verified, read_checkpoint,
+};
 use tlog_rs::tree::stored_hash_index;
-use tlog_rs::{Error, Log};
+use tlog_rs::{Error, Log, Result};
 
 /// Entries of different lengths; every fifth one is empty.
 fn entries(range: std::ops::Range<u64>) -> Vec<Vec<u8>> {
@@ -107,4 +113,288 @@ fn damaged_logs_do_not_produce_tiles() {
         assert!(tile(kind, 1).is_ok());
         assert!(tile(kind, 2).is_ok());
     }
+}
+
+fn checkpoint(log: &Log<impl Storage>, size: u64) -> Checkpoint {
+    Checkpoint {
+        origin: "example.com/tiles".into(),
+        size,
+        root: log.root_at(size).unwrap(),
+        extensions: vec![],
+    }
+}
+
+/// Writes every tile of the first `size` entries to `dir`.
+fn write_tiles(log: &Log<impl Storage>, size: u64, dir: &Path) {
+    for tile in Tile::added(0, size) {
+        let path = dir.join(tile.path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, log.tile(&tile).unwrap()).unwrap();
+    }
+}
+
+fn verify(dir: &Path, checkpoint: &Checkpoint) -> Result<Verified> {
+    TileReader::open(dir, checkpoint)?.verify()
+}
+
+/// Entries of the log in `tests/data/tessera`, spelled as they are there.
+const TESSERA_ENTRIES: [&str; 15] = [
+    "one", "two", "three", "four", "five", "six", "seven", "eit", "nain", "ten", "ileven", "twelf",
+    "threeten", "fourten", "fivten",
+];
+
+fn tessera_log() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/tessera/log")
+}
+
+/// A directory that Tessera's own storage driver wrote, at each of its 16
+/// checkpoints.
+#[test]
+fn reads_a_log_written_by_tessera() {
+    let dir = tessera_log();
+    let key = "example.com/log/testdata+33d7b496+AeHTu4Q3hEIMHNqc6fASMsq3rKNx280NI+oO5xCFkkSx";
+    let key = Verifier::from_vkey(key).unwrap();
+    for size in 0..=15 {
+        let note = fs::read(dir.join(format!("checkpoint.{size}"))).unwrap();
+        let signed = open_checkpoint(&note, slice::from_ref(&key), None).unwrap();
+        assert_eq!(signed.checkpoint.size, size);
+        let reader = TileReader::open(&dir, &signed.checkpoint).unwrap();
+        let tiles = u64::from(size > 0);
+        assert_eq!(
+            reader.verify().unwrap(),
+            Verified {
+                entries: size,
+                bundles: tiles,
+                hash_tiles: tiles
+            }
+        );
+        for (index, want) in (0..size).zip(TESSERA_ENTRIES) {
+            assert_eq!(reader.entry(index).unwrap(), want.as_bytes());
+        }
+    }
+    let latest = read_checkpoint(&dir).unwrap().unwrap();
+    assert_eq!(latest, fs::read(dir.join("checkpoint.15")).unwrap());
+    assert_eq!(read_checkpoint(dir.join("tile")).unwrap(), None);
+}
+
+#[test]
+fn reads_trees_around_tile_boundaries() {
+    for size in [
+        0, 1, 2, 255, 256, 257, 511, 512, 513, 65_535, 65_536, 65_537,
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        let log = memory_log(size);
+        write_tiles(&log, size, d.path());
+        let reader = TileReader::open(d.path(), &checkpoint(&log, size)).unwrap();
+        assert_eq!(reader.size(), size);
+        // Unoptimized builds take seconds for a tree of 65,536 entries, so
+        // only one of that size is checked completely.
+        if !matches!(size, 65_535 | 65_536) {
+            let bundles = size.div_ceil(256);
+            let hash_tiles = Tile::added(0, size).count() as u64 - bundles;
+            let want = Verified {
+                entries: size,
+                bundles,
+                hash_tiles,
+            };
+            assert_eq!(reader.verify().unwrap(), want);
+        }
+        for index in [0, 1, 254, 255, 256, size / 2, size.saturating_sub(1)] {
+            if index < size {
+                let proof = reader.inclusion_proof(index).unwrap();
+                assert_eq!(proof, log.inclusion_proof(index, size).unwrap());
+                assert_eq!(reader.entry(index).unwrap(), log.entry(index).unwrap());
+            }
+        }
+        for index in [size, size + 1, size + 256, u64::MAX] {
+            let proof = reader.inclusion_proof(index);
+            assert!(matches!(proof, Err(Error::OutOfRange(_))), "{index}");
+            let entry = reader.entry(index);
+            assert!(matches!(entry, Err(Error::OutOfRange(_))), "{index}");
+        }
+    }
+}
+
+/// Logs may delete a partial tile once the complete tile exists, so clients
+/// with an older checkpoint have to make do with the complete one.
+#[test]
+fn complete_tiles_stand_in_for_deleted_partial_tiles() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(600);
+    write_tiles(&log, 600, d.path());
+    for size in [1, 255, 256, 300, 511] {
+        // The level 1 tile is still partial in the larger tree, so this one
+        // has to be there.
+        if let Some(tile) = Tile::new(TileKind::Hashes(1), 0, size) {
+            fs::write(d.path().join(tile.path()), log.tile(&tile).unwrap()).unwrap();
+        }
+        let verified = verify(d.path(), &checkpoint(&log, size)).unwrap();
+        assert_eq!(verified.entries, size);
+    }
+    // Neither the partial tile for this size nor a complete one exists.
+    let err = verify(d.path(), &checkpoint(&log, 550)).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "verification failed: tile/0/002.p/38 is missing"
+    );
+}
+
+/// Changing any one byte of any file must be noticed.
+#[test]
+fn every_changed_byte_is_noticed() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(7);
+    let cp = checkpoint(&log, 7);
+    write_tiles(&log, 7, d.path());
+    let mut changed = 0;
+    for tile in Tile::added(0, 7) {
+        let path = d.path().join(tile.path());
+        let good = fs::read(&path).unwrap();
+        for i in 0..good.len() {
+            for flip in [0x01, 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[i] ^= flip;
+                fs::write(&path, bad).unwrap();
+                assert!(verify(d.path(), &cp).is_err(), "{} byte {i}", tile.path());
+                changed += 1;
+            }
+        }
+        fs::write(&path, good).unwrap();
+    }
+    // 7 hashes, and 7 entries of 88 bytes in total with their lengths.
+    assert_eq!(changed, 3 * (7 * 32 + 7 * 2 + 88));
+    verify(d.path(), &cp).unwrap();
+}
+
+/// The same for a tree with complete tiles and two levels, with a sample of
+/// the bytes, and for files that are cut short, extended, swapped or gone.
+#[test]
+fn damaged_files_are_noticed() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(600);
+    let cp = checkpoint(&log, 600);
+    write_tiles(&log, 600, d.path());
+    let tiles: Vec<_> = Tile::added(0, 600).collect();
+    assert_eq!(tiles.len(), 7);
+    for tile in &tiles {
+        let path = d.path().join(tile.path());
+        let good = fs::read(&path).unwrap();
+        let mut bad = Vec::new();
+        for i in (0..good.len()).step_by(good.len() / 7) {
+            bad.push(good.clone());
+            bad.last_mut().unwrap()[i] ^= 1;
+        }
+        for cut in [1, 2, 32, good.len()] {
+            bad.push(good[..good.len() - cut].to_vec());
+        }
+        for extra in [1, 2, 32] {
+            bad.push([&good[..], &vec![0; extra]].concat());
+        }
+        for bad in bad {
+            fs::write(&path, bad).unwrap();
+            let err = verify(d.path(), &cp).unwrap_err();
+            assert!(matches!(err, Error::Verification(_) | Error::Malformed(_)));
+        }
+        fs::remove_file(&path).unwrap();
+        let err = verify(d.path(), &cp).unwrap_err().to_string();
+        assert!(
+            err.ends_with(&format!("{} is missing", tile.path())),
+            "{err}"
+        );
+        fs::write(&path, good).unwrap();
+    }
+
+    for dir in ["tile/entries", "tile/0"] {
+        let [a, b, tmp] = ["000", "001", "tmp"].map(|f| d.path().join(dir).join(f));
+        let swap = || {
+            fs::rename(&a, &tmp).unwrap();
+            fs::rename(&b, &a).unwrap();
+            fs::rename(&tmp, &b).unwrap();
+        };
+        swap();
+        assert!(verify(d.path(), &cp).is_err());
+        swap();
+    }
+    verify(d.path(), &cp).unwrap();
+}
+
+/// Tiles that are consistent with each other, but of another log.
+#[test]
+fn another_tree_is_noticed() {
+    let d = tempfile::tempdir().unwrap();
+    let mut other = entries(0..600);
+    other[17] = b"rewritten".to_vec();
+    let mut forged = Log::new(MemoryStorage::new());
+    forged.append_batch(&other).unwrap();
+    write_tiles(&forged, 600, d.path());
+    verify(d.path(), &checkpoint(&forged, 600)).unwrap();
+    let err = verify(d.path(), &checkpoint(&memory_log(600), 600)).unwrap_err();
+    assert!(err.to_string().contains("the tiles yield root"), "{err}");
+}
+
+/// A signed tree size that the directory cannot back up must not make the
+/// reader overflow, allocate or loop.
+#[test]
+fn huge_trees_fail_at_once() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(3);
+    write_tiles(&log, 3, d.path());
+    let mut cp = checkpoint(&log, 3);
+    cp.size = i64::MAX as u64;
+    let err = verify(d.path(), &cp).unwrap_err().to_string();
+    assert!(err.ends_with("tile/7/000.p/127 is missing"), "{err}");
+    for size in [1 << 63, u64::MAX] {
+        cp.size = size;
+        let err = verify(d.path(), &cp).unwrap_err();
+        assert!(matches!(err, Error::OutOfRange(_)));
+    }
+}
+
+/// Files that would block, never end or fill the memory if they were just
+/// opened and read.
+#[cfg(unix)]
+#[test]
+fn unusual_files_are_not_read() {
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(3);
+    let cp = checkpoint(&log, 3);
+    write_tiles(&log, 3, d.path());
+    fs::write(d.path().join("checkpoint"), "").unwrap();
+    for file in ["tile/0/000.p/3", "tile/entries/000.p/3", "checkpoint"] {
+        let path = d.path().join(file);
+        let good = fs::read(&path).unwrap();
+        let attempt = || match file {
+            "checkpoint" => read_checkpoint(d.path()).unwrap_err().to_string(),
+            _ => verify(d.path(), &cp).unwrap_err().to_string(),
+        };
+
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        assert!(attempt().ends_with("not a regular file"));
+        fs::remove_dir(&path).unwrap();
+
+        symlink("/dev/zero", &path).unwrap();
+        assert!(attempt().ends_with("not a regular file"));
+        fs::remove_file(&path).unwrap();
+
+        assert!(
+            Command::new("mkfifo")
+                .arg(&path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(attempt().ends_with("not a regular file"));
+        fs::remove_file(&path).unwrap();
+
+        // Sparse, so it takes up no space.
+        fs::File::create(&path).unwrap().set_len(1 << 32).unwrap();
+        let err = attempt();
+        assert!(err.contains("is longer than"), "{err}");
+        fs::write(&path, good).unwrap();
+    }
+    verify(d.path(), &cp).unwrap();
 }

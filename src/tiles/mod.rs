@@ -13,8 +13,14 @@
 //! groups of three digits, all but the last after an `x`: tile 1234067 is
 //! `x001/x234/067`. The last tile of a level can be *partial*: it holds
 //! fewer than 256 items, and its path ends in `.p/<width>`.
+//!
+//! [`TileReader`] checks a directory in this layout against a checkpoint.
+
+mod reader;
 
 use std::iter;
+
+pub use reader::{TileReader, Verified, read_checkpoint};
 
 use crate::Log;
 use crate::error::{Error, Result};
@@ -34,6 +40,9 @@ pub const MAX_BUNDLE_ENTRY_SIZE: usize = u16::MAX as usize;
 /// Number of tile levels in a tree whose size fits in 64 bits.
 const LEVELS: u8 = 8;
 
+/// File name of the signed checkpoint.
+const CHECKPOINT: &str = "checkpoint";
+
 /// What a [`Tile`] holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TileKind {
@@ -51,6 +60,11 @@ impl TileKind {
             TileKind::Entries => size,
             TileKind::Hashes(level) => size.checked_shr(8 * u32::from(level)).unwrap_or(0),
         }
+    }
+
+    /// How many tiles of this kind a tree of `size` entries has.
+    fn tiles(self, size: u64) -> u64 {
+        self.items(size).div_ceil(TILE_WIDTH)
     }
 }
 
@@ -82,13 +96,10 @@ impl Tile {
         iter::once(TileKind::Entries)
             .chain((0..LEVELS).map(TileKind::Hashes))
             .flat_map(move |kind| {
-                let (from, to) = (kind.items(old), kind.items(new));
+                let from = kind.items(old);
                 // The last tile of a level that has not grown is unchanged.
-                let end = if from < to {
-                    to.div_ceil(TILE_WIDTH)
-                } else {
-                    0
-                };
+                let grown = from < kind.items(new);
+                let end = if grown { kind.tiles(new) } else { 0 };
                 (from / TILE_WIDTH..end).filter_map(move |index| Tile::new(kind, index, new))
             })
     }

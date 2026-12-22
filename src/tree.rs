@@ -52,6 +52,25 @@ pub fn stored_hash_count(n: u64) -> u64 {
     2 * n - u64::from(n.count_ones())
 }
 
+/// The inverse of [`stored_hash_index`]: the `(level, n)` whose hash is at
+/// position `index`.
+pub fn split_stored_hash_index(index: u64) -> (u32, u64) {
+    // Appending leaf n writes the positions from stored_hash_count(n) on:
+    // its own hash, then one per level for the subtrees it completes. Find
+    // the leaf that wrote `index`. As stored_hash_count(n) is just below
+    // 2n, it is at or a little after leaf index / 2.
+    let mut n = index / 2;
+    let mut first = stored_hash_count(n);
+    while let Some(next) = first.checked_add(1 + u64::from(n.trailing_ones()))
+        && next <= index
+    {
+        n += 1;
+        first = next;
+    }
+    let level = (index - first) as u32;
+    (level, n >> level)
+}
+
 /// Computes the stored hashes that appending leaf number `n` (zero-based)
 /// with hash `leaf` adds to the sequence: the leaf hash itself, then one
 /// hash for every subtree the leaf completes.
@@ -209,6 +228,7 @@ mod tests {
                     next,
                     "leaf {leaf} level {level}"
                 );
+                assert_eq!(split_stored_hash_index(next), (level, idx));
                 next += 1;
                 if idx & 1 == 0 {
                     break;
@@ -217,6 +237,21 @@ mod tests {
                 level += 1;
             }
         }
+    }
+
+    #[test]
+    fn split_stored_hash_index_of_large_trees() {
+        for leaves in [1 << 20, (1 << 40) + 12_345, i64::MAX as u64] {
+            for level in 0..leaves.ilog2() {
+                let last = (leaves >> level) - 1;
+                for n in [0, last / 2, last] {
+                    let index = stored_hash_index(level, n);
+                    assert_eq!(split_stored_hash_index(index), (level, n));
+                }
+            }
+        }
+        // The largest position does not overflow either.
+        assert_eq!(split_stored_hash_index(u64::MAX), (0, 1 << 63));
     }
 
     #[test]
