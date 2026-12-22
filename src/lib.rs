@@ -44,6 +44,7 @@ pub mod note;
 pub mod policy;
 pub mod proof;
 pub mod storage;
+pub mod tiles;
 pub mod tree;
 
 pub use crate::error::{Error, Result};

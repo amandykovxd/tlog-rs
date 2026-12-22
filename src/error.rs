@@ -31,6 +31,21 @@ pub enum Error {
         limit: usize,
     },
 
+    /// An entry does not fit in a C2SP `tlog-tiles` entry bundle (see
+    /// [`crate::tiles::MAX_BUNDLE_ENTRY_SIZE`]), so no tree that contains it
+    /// can be exported as tiles.
+    #[error(
+        "entry {index} is {size} bytes, but a tlog-tiles entry bundle holds at most {} bytes \
+         per entry; only trees up to size {index} can be exported",
+        crate::tiles::MAX_BUNDLE_ENTRY_SIZE
+    )]
+    EntryTooLargeForBundle {
+        /// Index of the entry.
+        index: u64,
+        /// Size of the entry in bytes.
+        size: usize,
+    },
+
     /// Text input (proof, checkpoint, note, key) could not be parsed.
     #[error("malformed input: {0}")]
     Malformed(String),
