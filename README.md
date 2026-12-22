@@ -5,7 +5,8 @@
 A small, single-node **transparency log** in Rust: an append-only Merkle
 tree with RFC 6962 hashing, inclusion and consistency proofs,
 Ed25519-signed checkpoints in the C2SP format (the format the Go checksum database
-serves), and verification of witness cosignatures on those checkpoints.
+serves), verification of witness cosignatures on those checkpoints, and
+export to static files that any web server can host.
 
 It is a learning-scale implementation, written to understand (and show)
 how the pieces of a transparency log fit together: the tree arithmetic,
@@ -42,10 +43,10 @@ and the Go module checksum database rely on.
 | Witness policies: logs plus a k-of-n quorum of witnesses, policy files | done | C2SP `tlog-policy` |
 | In-memory storage | done | |
 | Crash-safe file storage | done | own format, see [storage](#storage) |
+| Static tiles: exporting a log to files that any web server can host, and verifying such files | done | C2SP `tlog-tiles` |
 | CLI (`tlog`) | done | |
 | HTTP server | **not implemented** (planned, see issues) | |
 | RFC 9162 wire formats (TLS structs, `get-sth` JSON, SCTs) | **not implemented** | |
-| C2SP `tlog-tiles` (static tile API) | **not implemented** | |
 | Running a witness (consistency checks, state, the `tlog-witness` HTTP API) | **not implemented** | C2SP `tlog-witness` |
 | ML-DSA-44 cosignatures (type `0x06`), subtree cosignatures | **not implemented** | C2SP `tlog-cosignature` |
 | Other note signature types (ECDSA, RFC 6962 tree heads) | **not implemented** (they are reported as unverified, as the spec requires) | |
@@ -72,6 +73,15 @@ and the Go module checksum database rely on.
   the known-answer vectors in `src/note.rs` were computed independently
   with Python's `cryptography` package; the signed message also matches
   the C2SP example and sigsum-go's `TestToCosignedData` vector.
+* **Static tiles** are checked in CI by the client and the integrity
+  checker (`fsck`) of [Tessera](https://github.com/transparency-dev/tessera)
+  v1.0.4 (`conformance/`), which read exported logs from a static HTTP
+  file server. The tree sizes are 1, 2, 255, 256, 257, 511, 512, 513,
+  65535, 65536, 65537 and 256257. To show that this check can fail, it has
+  to reject a flipped bit and a wrong file name in each kind of file. In
+  the other direction, a log that Tessera wrote verifies here, and
+  exporting the same entries gives the same files byte for byte
+  (`tests/tiles.rs`).
 
 ## Design
 
@@ -213,6 +223,82 @@ cosigned by witness.navigli.sunlight.geomys.org at 2026-12-21T12:17:40Z
 
 The CLI does not cosign; the library does (below).
 
+### Static tiles
+
+`tlog export` writes the log to a directory in the C2SP
+[`tlog-tiles`](https://c2sp.org/tlog-tiles) layout: the signed
+checkpoint, the hashes of the tree in tiles of 256, and the entries in
+bundles of 256. Any web server can host these files, and existing tile
+clients can read them. Continuing with the log from above:
+
+```console
+$ tlog export mylog public
+exported example.com/mylog at size 4 to public: 2 tiles written, 0 outdated ones deleted
+$ seq 1000 | tlog append mylog --lines > /dev/null
+appended 1000 entries; tree size is now 1004
+$ tlog export mylog public
+exported example.com/mylog at size 1004 to public: 9 tiles written, 2 outdated ones deleted
+$ find public -type f | sort
+public/LOCK
+public/checkpoint
+public/tile/0/000
+public/tile/0/001
+public/tile/0/002
+public/tile/0/003.p/236
+public/tile/1/000.p/3
+public/tile/entries/000
+public/tile/entries/001
+public/tile/entries/002
+public/tile/entries/003.p/236
+$ tlog verify tiles --vkey-file mylog/verifier.key public
+ok: example.com/mylog at size 1004, root J+mkdKSFOdXLU08m0l5VNIuVhuFBxJlVfjlWpmu6RL8=
+checked 5 hash tiles, 4 entry bundles and 1004 inclusion proofs
+```
+
+`tlog verify tiles` does not trust the directory. It recomputes the root
+hash from the tiles, compares every hash and entry, and checks an
+inclusion proof for each entry that it builds from the tiles alone. To
+check that nothing has been changed or removed since you saved an older
+checkpoint, verify the directory a second time with
+`--checkpoint old-checkpoint`.
+
+Other software can check it too. This is Tessera's `fsck`, while
+`python3 -m http.server --bind 127.0.0.1 --directory public 8080` runs:
+
+```console
+$ go run github.com/transparency-dev/tessera/cmd/fsck@v1.0.4 --ui=false --N=8 --storage_url=http://localhost:8080/ --public_key=mylog/verifier.key
+I1222 20:51:35.017461    9994 fsck.go:91] Fsck: checking log of size 1004
+I1222 20:51:35.022229    9994 fsck.go:161] Successfully fsck'd log with size 1004 and root J+mkdKSFOdXLU08m0l5VNIuVhuFBxJlVfjlWpmu6RL8= (27e9a474a48539d5cb534f26d25e55348b9586e141c499557e3956a66bba44bf)
+```
+
+* **Repeated exports** write only the new tiles and never change a file
+  that exists. They refuse to replace a checkpoint that is newer, or that
+  belongs to another log or key.
+* **Crashes and concurrent readers.** The checkpoint is replaced
+  atomically, after all the tiles it needs are on disk. After a crash, the
+  next export continues where the last one stopped. If you copy the
+  directory to another machine, do it while no export is running: `tile/`
+  first, then `checkpoint`, and only then delete old files there.
+* **Partial tiles.** The last tile of a level usually has fewer than 256
+  items, and its name says how many (`003.p/236`). It is kept until the
+  complete tile has been published and then deleted, which the
+  specification allows: clients with an older checkpoint can read the
+  complete tile instead. Export a checkpoint before you hand it out: a directory
+  has no partial tiles for checkpoints that were never exported to it.
+* **Large entries.** The format has 16 bits for the length of an entry,
+  so a log can only be exported up to the first entry over 65,535 bytes.
+  The export fails and names that entry, and `--size` exports the tree
+  before it. `tlog append` accepts such entries, but prints a note.
+* **Serving.** `checkpoint` needs
+  `Content-Type: text/plain; charset=utf-8` and should be cached for a few
+  seconds at most. Files under `tile/` are `application/octet-stream` and
+  never change, so they can be cached for long. Redirects are not allowed.
+  `LOCK` is not part of the layout and need not be served.
+* **Repairs.** An export reads only a small part of the older files again;
+  `tlog verify tiles` reads all of them. To restore missing files, delete
+  `checkpoint` and export again. Files with wrong contents are reported,
+  never overwritten, so delete them first.
+
 ### Library
 
 ```rust
@@ -220,6 +306,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tlog_rs::{Log, hash::leaf_hash, storage::FileStorage};
 use tlog_rs::note::{Cosigner, Signer};
 use tlog_rs::policy::{Policy, Quorum};
+use tlog_rs::tiles::{self, TileReader};
 
 let mut log = Log::new(FileStorage::create("my-log")?);
 log.append_batch(&[b"alpha".as_slice(), b"bravo", b"charlie"])?;
@@ -242,6 +329,11 @@ let cosigned = note + &checkpoint.cosign(&witness, now)?;
 // witnesses (Quorum::at_least) or come from a C2SP tlog-policy file.
 let policy = Policy::new(vec![signer.verifier()], Quorum::Witness(witness.verifier()))?;
 let verified = policy.open_checkpoint(cosigned.as_bytes(), None)?.checkpoint;
+
+// Publish the log as static files, with the cosigned checkpoint, and
+// verify all of them.
+tiles::export(&log, "public", &cosigned, &signer.verifier())?;
+TileReader::open("public", &verified)?.verify()?;
 ```
 
 The default feature is `cli`; use `default-features = false` for the
@@ -315,22 +407,24 @@ signature.
 
 * Single writer, single node; the whole log is behind one lock and the
   `LOCK` file prevents a second process from opening it at all (even
-  read-only commands such as `tlog head` fail while another process holds
-  it).
+  `tlog head` and `tlog export`, which only read it, fail while another
+  process holds it).
 * Open does not read `entries.dat` as a whole any more (see Storage),
   so damage to a committed entry other than the last is found when that
   entry is read or by `tlog check`, not on open.
 * Rebuilding `index.dat` (first open of an older log, or after damage)
   still scans all of `entries.dat` and holds the new slots (16 bytes per
   entry) in memory while writing them.
-* Entries are limited to 16 MiB.
+* Entries are limited to 16 MiB, and to 65,535 bytes in logs that are to
+  be exported as tiles.
+* `tlog export` publishes a checkpoint with the log's own signature only.
+  To publish one with cosignatures, use `tiles::export` from the library.
 * Proof generation does `O(log² n)` 32-byte positional reads; there is no
   cache.
 * Windows: the code builds against Windows APIs (`seek_read`/
   `seek_write`), but it is not tested in CI, and directory fsync is a
   no-op there.
-* No HTTP server, no log pruning, no tiles, no RFC 9162 wire formats, no
-  SCTs.
+* No HTTP server, no log pruning, no RFC 9162 wire formats, no SCTs.
 * Witness cosignatures are Ed25519 only. C2SP recommends ML-DSA-44
   (type `0x06`) for new witnesses, and only ML-DSA-44 can make subtree
   cosignatures; neither is implemented. A policy file that lists an
@@ -345,7 +439,7 @@ single-node implementation of the same core ideas.
 
 | | tlog-rs | [Trillian](https://github.com/google/trillian) | [Tessera](https://github.com/transparency-dev/tessera) | [Sigsum](https://www.sigsum.org/) |
 |---|---|---|---|---|
-| What it is | library + CLI; verifies witness cosignatures but runs no witness | general-purpose log server (gRPC); historically the backend of Google's CT logs | library for building tile-based ("static") logs | a minimal log design in which witness cosigning is central |
+| What it is | library + CLI; exports static tiles; verifies witness cosignatures but runs no witness | general-purpose log server (gRPC); historically the backend of Google's CT logs | library for building tile-based ("static") logs | a minimal log design in which witness cosigning is central |
 | Scale | one process, one machine, local files | distributed, database-backed | designed for large public logs on cloud or POSIX storage | public service |
 | Production use | none | yes | yes | yes |
 
@@ -360,16 +454,23 @@ cargo test --all-features
 
 | suite | what it checks |
 |---|---|
-| unit tests (`src/`) | hashing, tree arithmetic, text formats, Go `note` vectors, a real `sum.golang.org` checkpoint; cosignature known-answer vectors, real witness-cosigned checkpoints, `tlog-policy` parsing (the spec's example and a real policy) |
+| unit tests (`src/`) | hashing, tree arithmetic, text formats, Go `note` vectors, a real `sum.golang.org` checkpoint; cosignature known-answer vectors, real witness-cosigned checkpoints, `tlog-policy` parsing (the spec's example and a real policy); an export that stops before each of its steps, also with a simulated power failure |
 | `tests/vectors.rs` | all 196 transparency-dev/merkle probes; RFC 6962 reference roots and node hashes; generated proofs byte-identical to reference proofs |
 | `tests/properties.rs` | proptest: roots/proofs equal a naive transcription of RFC 6962; every proof verifies; bit flips, truncation, extension, wrong leaf/index/root and forked histories fail; batching does not change the tree; file and memory backends agree across reopen; any one-byte change to a cosigned checkpoint fails the policy |
 | `tests/recovery.rs` | every torn prefix of an uncommitted append is discarded; zero-filled tails; stale `HEAD.tmp`; corruption of committed data is reported, not repaired; `index.dat` truncated at every byte, with a damaged header or slot, or missing (older logs) is rebuilt or reported, never trusted; locking |
-| `tests/cli.rs` | end-to-end CLI workflow; SIGKILL during `tlog append` leaves whole batches only; `--witness-key`, `--witness-threshold` and `--policy` against real cosigned checkpoints and a cosigned local log |
+| `tests/tiles.rs` | tiles equal their definition in the spec; a log written by Tessera verifies at every size and is reproduced byte for byte; damaged tiles, and files that would block or never end, are rejected; repeated exports write only what is new; every checkpoint seen while exports are running has all of its tiles |
+| `tests/cli.rs` | end-to-end CLI workflow; SIGKILL during `tlog append` leaves whole batches only; SIGKILL during `tlog export` leaves a checkpoint with all of its tiles; `--witness-key`, `--witness-threshold` and `--policy` against real cosigned checkpoints and a cosigned local log |
 
-At the time of writing `cargo test --all-features` runs 84 test
-functions (including two doctests). CI runs fmt, clippy (`-D warnings`,
+At the time of writing `cargo test --all-features` runs 118 test
+functions (including three doctests). CI runs fmt, clippy (`-D warnings`,
 with and without default features), tests on Ubuntu and macOS, the MSRV
-(1.89) tests, docs and `cargo-deny`.
+(1.89) tests, docs, `cargo-deny`, and the check of exported tiles with
+Tessera. The latter needs Go:
+
+```sh
+cargo build --release
+cd conformance && TLOG=../target/release/tlog go test -v
+```
 
 ## Further reading
 
@@ -379,6 +480,7 @@ with and without default features), tests on Ubuntu and macOS, the MSRV
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
 [MIT license](LICENSE-MIT) at your option. Test vectors under
-`tests/data/transparency-dev/` are Apache-2.0 (see the README there);
+`tests/data/transparency-dev/` and the tile log under
+`tests/data/tessera/` are Apache-2.0 (see the READMEs there);
 the files under `tests/data/witness/` list their sources and licenses in
 the README there.

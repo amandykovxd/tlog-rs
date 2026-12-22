@@ -925,7 +925,8 @@ mod tests {
         let n = open(signed(SOFA, &[&line]).as_bytes(), &[g.verifier()]).unwrap();
         assert_eq!(n.verified[0].timestamp, Some(1));
         let skey = g.to_skey();
-        let secret = skey.rsplit('+').next().unwrap();
+        // PRIVATE+KEY+<name>+<hash>+<key>, and base64 can contain a `+` too.
+        let secret = skey.splitn(5, '+').nth(4).unwrap();
         assert!(!format!("{g:?}").contains(secret));
     }
 }

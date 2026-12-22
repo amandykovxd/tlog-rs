@@ -14,6 +14,7 @@ use tlog_rs::note::{SignatureType, Signer, Verifier};
 use tlog_rs::policy::{Policy, Quorum};
 use tlog_rs::proof::{ConsistencyProof, InclusionProof};
 use tlog_rs::storage::FileStorage;
+use tlog_rs::tiles::{self, MAX_BUNDLE_ENTRY_SIZE, TileReader};
 use tlog_rs::{Error, Log};
 
 const SIGNING_KEY: &str = "signing.key";
@@ -45,6 +46,7 @@ enum Cmd {
     },
     /// Append entries. Each FILE is one entry; with no FILE (or `-`), stdin
     /// is one entry. All entries of one invocation are committed together.
+    /// Entries over 65535 bytes cannot be exported as tiles.
     Append {
         /// Log directory.
         dir: PathBuf,
@@ -88,7 +90,21 @@ enum Cmd {
         #[arg(long)]
         new: Option<u64>,
     },
-    /// Verify checkpoints and proofs without access to the log.
+    /// Export the log to directory OUT as static files in the C2SP
+    /// tlog-tiles layout, for any web server to serve. Repeat the command to
+    /// publish new entries.
+    Export {
+        /// Log directory.
+        dir: PathBuf,
+        /// Directory to export to (created if missing).
+        out: PathBuf,
+        /// Export only the first SIZE entries [default: all].
+        #[arg(long)]
+        size: Option<u64>,
+        #[command(flatten)]
+        key: KeyFile,
+    },
+    /// Verify checkpoints, proofs and tiles without access to the log.
     #[command(subcommand)]
     Verify(VerifyCmd),
     /// Recompute every hash in the log from its entries and compare.
@@ -169,6 +185,17 @@ enum VerifyCmd {
         #[arg(long)]
         proof: PathBuf,
     },
+    /// Verify a directory in the C2SP tlog-tiles layout against a signed
+    /// checkpoint: every hash and every entry, with inclusion proofs.
+    Tiles {
+        #[command(flatten)]
+        v: VerifierArg,
+        /// Signed checkpoint file [default: DIR/checkpoint].
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Directory that holds `checkpoint` and `tile`.
+        dir: PathBuf,
+    },
 }
 
 fn main() -> ExitCode {
@@ -210,13 +237,34 @@ fn write_private(path: &Path, contents: &str) -> io::Result<()> {
     f.sync_all()
 }
 
+impl KeyFile {
+    fn path(&self, dir: &Path) -> PathBuf {
+        let default = || dir.join(SIGNING_KEY);
+        self.key_file.clone().unwrap_or_else(default)
+    }
+}
+
 fn load_signer(dir: &Path, key: &KeyFile) -> CliResult<Signer> {
-    let path = key
-        .key_file
-        .clone()
-        .unwrap_or_else(|| dir.join(SIGNING_KEY));
+    let path = key.path(dir);
     let s = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Signer::from_skey(s.trim())?)
+}
+
+/// Refuses to export to a directory that contains `private`, because all of
+/// that directory will be public.
+fn check_not_inside(private: &Path, out: &Path) -> CliResult {
+    // If `out` does not exist yet, it contains nothing.
+    if let Ok(real) = out.canonicalize()
+        && private.canonicalize()?.starts_with(real)
+    {
+        return Err(format!(
+            "{} contains {}, which must not be published",
+            out.display(),
+            private.display()
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Parses a --witness-key value. Some witnesses (such as the Armored
@@ -289,9 +337,13 @@ impl Checker {
 
     /// Reads and verifies a signed checkpoint file.
     fn open(&self, path: &Path) -> CliResult<SignedCheckpoint> {
-        let msg = read_text(path)?;
+        self.check(read_text(path)?.as_bytes(), path)
+    }
+
+    /// Verifies a signed checkpoint that was read from `path`.
+    fn check(&self, note: &[u8], path: &Path) -> CliResult<SignedCheckpoint> {
         self.policy
-            .open_checkpoint(msg.as_bytes(), self.origin.as_deref())
+            .open_checkpoint(note, self.origin.as_deref())
             .map_err(|e| format!("{}: {e}", path.display()).into())
     }
 }
@@ -383,6 +435,14 @@ fn run(cli: Cli) -> CliResult {
                 entries.len(),
                 range.end
             );
+            let too_large = |(_, e): &(u64, &Vec<u8>)| e.len() > MAX_BUNDLE_ENTRY_SIZE;
+            if let Some((i, e)) = range.zip(&entries).find(too_large) {
+                eprintln!(
+                    "note: entry {i} is {} bytes, which is too large for tiles: \
+                     `tlog export` can only export the first {i} entries",
+                    e.len()
+                );
+            }
         }
         Cmd::Head { dir, key } => {
             let signer = load_signer(&dir, &key)?;
@@ -402,6 +462,32 @@ fn run(cli: Cli) -> CliResult {
             let log = open_log(&dir)?;
             let new = new.unwrap_or(log.size());
             print!("{}", log.consistency_proof(old, new)?.to_text());
+        }
+        Cmd::Export {
+            dir,
+            out,
+            size,
+            key,
+        } => {
+            let signer = load_signer(&dir, &key)?;
+            check_not_inside(&dir, &out)?;
+            check_not_inside(&key.path(&dir), &out)?;
+            let log = open_log(&dir)?;
+            let mut checkpoint = log.checkpoint(signer.name())?;
+            if let Some(size) = size {
+                checkpoint.root = log.root_at(size)?;
+                checkpoint.size = size;
+            }
+            let note = checkpoint.sign(&[&signer])?;
+            let done = tiles::export(&log, &out, &note, &signer.verifier())?;
+            println!(
+                "exported {} at size {} to {}: {} tiles written, {} outdated ones deleted",
+                checkpoint.origin,
+                checkpoint.size,
+                out.display(),
+                done.written,
+                done.deleted
+            );
         }
         Cmd::Verify(v) => verify(v)?,
         Cmd::Check { dir } => {
@@ -478,6 +564,29 @@ fn verify(cmd: VerifyCmd) -> CliResult {
             println!(
                 "ok: tree size {} is a prefix of tree size {} in {}",
                 old.size, new.size, old.origin
+            );
+        }
+        VerifyCmd::Tiles { v, checkpoint, dir } => {
+            let checker = Checker::load(&v)?;
+            let cp = match checkpoint {
+                Some(path) => checker.open(&path)?,
+                None => {
+                    let note = tiles::read_checkpoint(&dir)?
+                        .ok_or_else(|| format!("{} has no checkpoint", dir.display()))?;
+                    checker.check(&note, &dir.join("checkpoint"))?
+                }
+            }
+            .checkpoint;
+            let done = TileReader::open(&dir, &cp)?.verify()?;
+            println!(
+                "ok: {} at size {}, root {}",
+                cp.origin,
+                cp.size,
+                cp.root.to_base64()
+            );
+            println!(
+                "checked {} hash tiles, {} entry bundles and {} inclusion proofs",
+                done.hash_tiles, done.bundles, done.entries
             );
         }
     }

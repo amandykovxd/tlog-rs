@@ -9,6 +9,8 @@
 //! * Witness cosignatures (C2SP `tlog-cosignature`) can be made and
 //!   verified, and required with a C2SP `tlog-policy` quorum
 //!   ([`policy::Policy`]).
+//! * A log can be exported as static files in the C2SP `tlog-tiles` layout,
+//!   and such a directory can be verified against a checkpoint ([`tiles`]).
 //! * Storage is pluggable: [`storage::MemoryStorage`] or the crash-safe
 //!   [`storage::FileStorage`].
 //!
@@ -37,12 +39,14 @@
 
 pub mod checkpoint;
 mod error;
+mod fs_util;
 pub mod hash;
 mod log;
 pub mod note;
 pub mod policy;
 pub mod proof;
 pub mod storage;
+pub mod tiles;
 pub mod tree;
 
 pub use crate::error::{Error, Result};

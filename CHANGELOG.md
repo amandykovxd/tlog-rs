@@ -49,6 +49,17 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   keyserver's log and its published policy, and an Armored Witness
   firmware log) and known-answer cosignature vectors computed with
   Python's `cryptography` package.
+- Static tiles (C2SP `tlog-tiles`): `tiles::export` and `tlog export`
+  write a log to a directory that any web server can host. Repeated
+  exports add the new tiles only, and the checkpoint is replaced after
+  all of its tiles are on disk. Entries over 65,535 bytes do not fit in
+  the format: the export stops with `Error::EntryTooLargeForBundle`, and
+  `tlog append` prints a note about them.
+- `tiles::TileReader` and `tlog verify tiles` check such a directory
+  against a checkpoint, without trusting it, and build inclusion proofs
+  from the tiles.
+- Conformance tests in CI: Tessera's client and integrity checker read
+  exported logs of 12 sizes, up to 256,257 entries.
 
 ### Changed
 
