@@ -37,6 +37,7 @@
 
 pub mod checkpoint;
 mod error;
+mod fs_util;
 pub mod hash;
 mod log;
 pub mod note;

@@ -57,12 +57,13 @@
 //! entry, so it checks every slot and record CRC, and recomputes every
 //! hash from the entries.
 
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::MAX_ENTRY_SIZE;
 use crate::error::{Error, Result};
+use crate::fs_util::{lock_dir, replace_file, sync_dir};
 use crate::hash::{HASH_SIZE, Hash};
 use crate::storage::Storage;
 use crate::tree::{HashReader, root_hash, stored_hash_count};
@@ -73,7 +74,6 @@ const INDEX: &str = "index.dat";
 const INDEX_TMP: &str = "index.dat.tmp";
 const HEAD: &str = "HEAD";
 const HEAD_TMP: &str = "HEAD.tmp";
-const LOCK: &str = "LOCK";
 const ENTRIES_MAGIC: &[u8; 8] = b"TLOGENT1";
 const HASHES_MAGIC: &[u8; 8] = b"TLOGHSH1";
 const INDEX_MAGIC: &[u8; 8] = b"TLOGIDX1";
@@ -346,20 +346,6 @@ impl Storage for FileStorage {
     }
 }
 
-fn lock_dir(dir: &Path) -> Result<File> {
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(LOCK))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(TryLockError::WouldBlock) => Err(Error::Locked(dir.display().to_string())),
-        Err(TryLockError::Error(e)) => Err(e.into()),
-    }
-}
-
 fn parse_record_header(h: &[u8; RECORD_HEADER as usize]) -> (u32, u32) {
     (
         u32::from_be_bytes([h[0], h[1], h[2], h[3]]),
@@ -587,31 +573,8 @@ fn read_head(dir: &Path) -> Result<(u64, Hash)> {
 
 /// Atomically replaces `HEAD`.
 fn write_head(dir: &Path, size: u64, root: &Hash) -> Result<()> {
-    let tmp = dir.join(HEAD_TMP);
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        f.write_all(format!("{HEAD_HEADER}\n{size}\n{}\n", root.to_hex()).as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp, dir.join(HEAD))?;
-    sync_dir(dir)?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-#[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> io::Result<()> {
-    // Directories cannot be opened for flushing on Windows; NTFS journals
-    // the rename itself. This path is untested.
-    Ok(())
+    let head = format!("{HEAD_HEADER}\n{size}\n{}\n", root.to_hex());
+    Ok(replace_file(dir, HEAD, HEAD_TMP, head.as_bytes())?)
 }
 
 #[cfg(unix)]
