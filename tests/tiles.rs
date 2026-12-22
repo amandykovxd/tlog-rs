@@ -1,15 +1,20 @@
-//! Tests of the C2SP `tlog-tiles` layout and of reading it back.
+//! Tests of the C2SP `tlog-tiles` layout, of exporting a log to a directory
+//! and of reading that back.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::SystemTime;
 
 use tlog_rs::checkpoint::{Checkpoint, open_checkpoint};
 use tlog_rs::hash::{Hash, leaf_hash, node_hash};
-use tlog_rs::note::Verifier;
+use tlog_rs::note::{Cosigner, Signer, Verifier};
 use tlog_rs::storage::{FileStorage, MemoryStorage, Storage};
 use tlog_rs::tiles::{
-    MAX_BUNDLE_ENTRY_SIZE, Tile, TileKind, TileReader, Verified, read_checkpoint,
+    Exported, MAX_BUNDLE_ENTRY_SIZE, Tile, TileKind, TileReader, Verified, export, read_checkpoint,
 };
 use tlog_rs::tree::stored_hash_index;
 use tlog_rs::{Error, Log, Result};
@@ -115,9 +120,11 @@ fn damaged_logs_do_not_produce_tiles() {
     }
 }
 
+const ORIGIN: &str = "example.com/tiles";
+
 fn checkpoint(log: &Log<impl Storage>, size: u64) -> Checkpoint {
     Checkpoint {
-        origin: "example.com/tiles".into(),
+        origin: ORIGIN.into(),
         size,
         root: log.root_at(size).unwrap(),
         extensions: vec![],
@@ -138,6 +145,7 @@ fn verify(dir: &Path, checkpoint: &Checkpoint) -> Result<Verified> {
 }
 
 /// Entries of the log in `tests/data/tessera`, spelled as they are there.
+const TESSERA_ORIGIN: &str = "example.com/log/testdata";
 const TESSERA_ENTRIES: [&str; 15] = [
     "one", "two", "three", "four", "five", "six", "seven", "eit", "nain", "ten", "ileven", "twelf",
     "threeten", "fourten", "fivten",
@@ -318,6 +326,36 @@ fn damaged_files_are_noticed() {
     verify(d.path(), &cp).unwrap();
 }
 
+/// An entry that was replaced together with its hash in the tile. The two
+/// agree, so only the proof against the root can tell.
+#[test]
+fn single_reads_are_checked_against_the_root() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(600);
+    let cp = checkpoint(&log, 600);
+    write_tiles(&log, 600, d.path());
+    let mut changed = entries(0..600);
+    changed[5] = b"another entry".to_vec();
+    let mut other = Log::new(MemoryStorage::new());
+    other.append_batch(&changed).unwrap();
+    for kind in [TileKind::Entries, TileKind::Hashes(0)] {
+        let tile = Tile::new(kind, 0, 600).unwrap();
+        fs::write(d.path().join(tile.path()), other.tile(&tile).unwrap()).unwrap();
+    }
+
+    let reader = TileReader::open(d.path(), &cp).unwrap();
+    assert!(matches!(reader.entry(5), Err(Error::Verification(_))));
+    // Every proof in this tile needs the hash of entry 5 or one above it.
+    for index in [4, 5, 6, 255] {
+        let proof = reader.inclusion_proof(index);
+        assert!(matches!(proof, Err(Error::Verification(_))), "{index}");
+    }
+    let proof = reader.inclusion_proof(256).unwrap();
+    assert_eq!(proof, log.inclusion_proof(256, 600).unwrap());
+    let err = reader.verify().unwrap_err().to_string();
+    assert!(err.contains("tile/0/000 does not match"), "{err}");
+}
+
 /// Tiles that are consistent with each other, but of another log.
 #[test]
 fn another_tree_is_noticed() {
@@ -397,4 +435,328 @@ fn unusual_files_are_not_read() {
         fs::write(&path, good).unwrap();
     }
     verify(d.path(), &cp).unwrap();
+}
+
+fn signer() -> Signer {
+    Signer::from_seed(ORIGIN, &[7; 32]).unwrap()
+}
+
+fn signed(log: &Log<impl Storage>, size: u64) -> String {
+    checkpoint(log, size).sign(&[&signer()]).unwrap()
+}
+
+/// Exports the first `size` entries.
+fn export_size(log: &Log<impl Storage>, size: u64, dir: &Path) -> Result<Exported> {
+    export(log, dir, &signed(log, size), &signer().verifier())
+}
+
+/// The checkpoint in `dir`, after verifying it and everything it needs.
+fn published(dir: &Path) -> Result<Checkpoint> {
+    let note = read_checkpoint(dir)?.expect("no checkpoint");
+    let cp = open_checkpoint(&note, &[signer().verifier()], Some(ORIGIN))?.checkpoint;
+    verify(dir, &cp)?;
+    Ok(cp)
+}
+
+/// All files below `dir` but the lock file, by relative path.
+fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(d) = dirs.pop() {
+        for entry in fs::read_dir(d).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.strip_prefix(dir).unwrap().to_str().unwrap();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if name != "LOCK" {
+                files.insert(name.to_owned(), fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// Exporting after every append gives the same files, byte for byte, as
+/// Tessera has written for the same entries and key.
+#[test]
+fn exports_what_tessera_writes() {
+    let key = "PRIVATE+KEY+example.com/log/testdata+33d7b496+\
+               AeymY/SZAX0jZcJ8enZ5FY1Dz+wTML2yWSkK+9DSF3eg";
+    let signer = Signer::from_skey(key).unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let mut log = Log::new(MemoryStorage::new());
+    let mut want = files(&tessera_log());
+    for size in 0..=15 {
+        if size > 0 {
+            log.append(TESSERA_ENTRIES[size - 1].as_bytes()).unwrap();
+        }
+        let checkpoint = log.checkpoint(TESSERA_ORIGIN).unwrap();
+        let note = checkpoint.sign(&[&signer]).unwrap();
+        export(&log, d.path(), &note, &signer.verifier()).unwrap();
+        let published = fs::read(d.path().join("checkpoint")).unwrap();
+        assert!(want.remove(&format!("checkpoint.{size}")) == Some(published));
+    }
+    assert!(files(d.path()) == want);
+}
+
+/// Every export writes the new tiles only, never touches a file that is
+/// already there, and leaves the checkpoints that were exported before
+/// readable.
+#[test]
+fn repeated_exports_are_incremental() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("not/there/yet");
+    let log = memory_log(1300);
+    let modified = |name: &str| fs::metadata(dir.join(name)).unwrap().modified().unwrap();
+    // Every tile that was ever written, and when.
+    let mut written: BTreeMap<String, SystemTime> = BTreeMap::new();
+    let sizes = [0, 1, 200, 256, 257, 511, 512, 700, 1024, 1300];
+    let mut old = 0;
+    for size in sizes {
+        let exported = export_size(&log, size, &dir).unwrap();
+        let added: Vec<_> = Tile::added(old, size).map(|t| t.path()).collect();
+        assert_eq!(exported.written, added.len() as u64);
+        for name in added {
+            let time = modified(&name);
+            assert!(written.insert(name, time).is_none());
+        }
+        let files = files(&dir);
+        for tile in Tile::added(0, size) {
+            assert!(files[&tile.path()] == log.tile(&tile).unwrap());
+        }
+        for (name, time) in &written {
+            if files.contains_key(name) {
+                assert_eq!(modified(name), *time, "{name} was rewritten at {size}");
+            } else {
+                let (complete, _) = name.rsplit_once(".p/").unwrap();
+                assert!(files.contains_key(complete), "{name} is gone at {size}");
+            }
+        }
+        for name in files.keys() {
+            assert!(name == "checkpoint" || written.contains_key(name), "{name}");
+        }
+
+        // There is nothing to do the second time.
+        let time = modified("checkpoint");
+        let again = export_size(&log, size, &dir).unwrap();
+        assert_eq!(again, Exported::default());
+        assert_eq!(modified("checkpoint"), time);
+        assert_eq!(published(&dir).unwrap().size, size);
+        old = size;
+    }
+    for size in sizes {
+        verify(&dir, &checkpoint(&log, size)).unwrap();
+    }
+}
+
+/// Partial tiles stay until the complete tile has been published.
+#[test]
+fn outdated_partial_tiles_are_deleted() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(600);
+    let partial = |dir: &str| match fs::read_dir(d.path().join(dir)) {
+        Ok(files) => files.count(),
+        Err(_) => 0,
+    };
+    for size in [10, 100, 255] {
+        assert_eq!(export_size(&log, size, d.path()).unwrap().deleted, 0);
+    }
+    assert_eq!(partial("tile/0/000.p"), 3);
+    assert_eq!(partial("tile/entries/000.p"), 3);
+    assert_eq!(export_size(&log, 300, d.path()).unwrap().deleted, 6);
+    assert_eq!(partial("tile/0/000.p"), 0);
+    assert_eq!(partial("tile/entries/000.p"), 0);
+    assert_eq!(partial("tile/0/001.p"), 1);
+    assert_eq!(export_size(&log, 600, d.path()).unwrap().deleted, 2);
+    // Tile 0 of level 1 is not complete before the tree has 65,536 entries.
+    assert_eq!(partial("tile/1/000.p"), 2);
+}
+
+/// Such an entry must not be cut short, and does not affect what was or can
+/// be exported without it.
+#[test]
+fn entries_too_large_for_a_bundle_stop_the_export() {
+    let mut log = memory_log(299);
+    log.append(&[1; 65_535]).unwrap();
+    log.append(&[2; 65_536]).unwrap();
+    log.append_batch(&entries(0..300)).unwrap();
+    let [old, new] = [(), ()].map(|()| tempfile::tempdir().unwrap());
+    export_size(&log, 280, old.path()).unwrap();
+    let before = files(old.path());
+    for d in [&old, &new] {
+        let err = export_size(&log, 601, d.path()).unwrap_err();
+        assert!(matches!(
+            err,
+            Error::EntryTooLargeForBundle {
+                index: 300,
+                size: 65_536
+            }
+        ));
+    }
+    assert_eq!(published(old.path()).unwrap().size, 280);
+    assert!(
+        before
+            .iter()
+            .all(|(n, c)| files(old.path()).get(n) == Some(c))
+    );
+    assert_eq!(read_checkpoint(new.path()).unwrap(), None);
+
+    // The largest tree without it, with the largest entry that does fit.
+    for d in [&old, &new] {
+        export_size(&log, 300, d.path()).unwrap();
+        let cp = published(d.path()).unwrap();
+        let reader = TileReader::open(d.path(), &cp).unwrap();
+        assert_eq!(reader.entry(299).unwrap(), [1; 65_535]);
+    }
+}
+
+/// Clients that have seen a checkpoint must never be shown an older tree or
+/// another one of the same log.
+#[test]
+fn refuses_to_replace_a_checkpoint_it_cannot_continue() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(600);
+    export_size(&log, 300, d.path()).unwrap();
+    let before = files(d.path());
+    let check = |result: Result<Exported>, want: &str| {
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains(want), "{err}");
+        assert!(files(d.path()) == before);
+    };
+
+    let smaller = export_size(&log, 299, d.path());
+    check(smaller, "already has size 300, which is more than 299");
+
+    let mut fork = memory_log(299);
+    fork.append_batch(&entries(1000..1300)).unwrap();
+    let fork = export_size(&fork, 599, d.path());
+    check(fork, "has another root than this log at size 300");
+
+    let key = Signer::from_seed(ORIGIN, &[8; 32]).unwrap();
+    let note = checkpoint(&log, 600).sign(&[&key]).unwrap();
+    let other_key = export(&log, d.path(), &note, &key.verifier());
+    check(other_key, "is not from this log");
+
+    let mut cp = checkpoint(&log, 600);
+    cp.origin = "example.com/other".into();
+    let note = cp.sign(&[&signer()]).unwrap();
+    let other_origin = export(&log, d.path(), &note, &signer().verifier());
+    check(other_origin, "is not from this log");
+
+    export_size(&log, 600, d.path()).unwrap();
+}
+
+#[test]
+fn refuses_checkpoints_of_another_tree() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path().join("out");
+    let log = memory_log(300);
+    let mut wrong_root = checkpoint(&log, 300);
+    wrong_root.root = log.root_at(299).unwrap();
+    let mut too_large = checkpoint(&log, 300);
+    too_large.size = 301;
+    for cp in [wrong_root, too_large] {
+        let note = cp.sign(&[&signer()]).unwrap();
+        assert!(export(&log, &dir, &note, &signer().verifier()).is_err());
+    }
+    // Not signed by the log.
+    let key = Signer::from_seed(ORIGIN, &[8; 32]).unwrap();
+    let note = checkpoint(&log, 300).sign(&[&key]).unwrap();
+    assert!(export(&log, &dir, &note, &signer().verifier()).is_err());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn never_overwrites_a_file() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(300);
+    let path = d.path().join("tile/0/000");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(&path, "something else").unwrap();
+    let err = export_size(&log, 300, d.path()).unwrap_err().to_string();
+    assert!(
+        err.ends_with("tile/0/000 exists, but is not this log's tile"),
+        "{err}"
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"something else");
+    assert_eq!(read_checkpoint(d.path()).unwrap(), None);
+    fs::remove_file(&path).unwrap();
+    export_size(&log, 300, d.path()).unwrap();
+    published(d.path()).unwrap();
+}
+
+/// If the directory has lost a tile that the next checkpoint needs as well,
+/// that is noticed before the checkpoint is published.
+#[test]
+fn damaged_directories_are_not_published() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(310);
+    export_size(&log, 300, d.path()).unwrap();
+    fs::remove_file(d.path().join("tile/1/000.p/1")).unwrap();
+    let old = read_checkpoint(d.path()).unwrap();
+    let err = export_size(&log, 310, d.path()).unwrap_err().to_string();
+    assert!(err.contains("tile/1/000.p/1 is missing"), "{err}");
+    assert_eq!(read_checkpoint(d.path()).unwrap(), old);
+
+    // The repair that the message suggests.
+    fs::remove_file(d.path().join("checkpoint")).unwrap();
+    export_size(&log, 310, d.path()).unwrap();
+    assert_eq!(published(d.path()).unwrap().size, 310);
+}
+
+/// Exporting again must not take cosignatures off a published checkpoint.
+#[test]
+fn keeps_cosignatures() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(3);
+    let witness = Cosigner::from_seed("example.com/witness", &[9; 32]).unwrap();
+    let plain = signed(&log, 3);
+    let [old, new] =
+        [1, 2].map(|time| plain.clone() + &checkpoint(&log, 3).cosign(&witness, time).unwrap());
+    let publish = |note: &str| {
+        export(&log, d.path(), note, &signer().verifier()).unwrap();
+        String::from_utf8(read_checkpoint(d.path()).unwrap().unwrap()).unwrap()
+    };
+    assert_eq!(publish(&plain), plain);
+    assert_eq!(publish(&old), old);
+    assert_eq!(publish(&plain), old);
+    assert_eq!(publish(&new), new);
+}
+
+#[test]
+fn exports_to_one_directory_exclude_each_other() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(3);
+    export_size(&log, 2, d.path()).unwrap();
+    let lock = fs::File::open(d.path().join("LOCK")).unwrap();
+    lock.lock().unwrap();
+    let err = export_size(&log, 3, d.path()).unwrap_err();
+    assert!(matches!(err, Error::Locked(_)));
+    drop(lock);
+    export_size(&log, 3, d.path()).unwrap();
+}
+
+/// Someone who reads the directory while it is being updated always finds a
+/// checkpoint with all of its tiles.
+#[test]
+fn readers_are_not_disturbed_by_exports() {
+    let d = tempfile::tempdir().unwrap();
+    let log = memory_log(1200);
+    export_size(&log, 1, d.path()).unwrap();
+    let done = AtomicBool::new(false);
+    let sizes = thread::scope(|s| {
+        let reader = s.spawn(|| {
+            let mut sizes = BTreeSet::new();
+            while !done.load(Ordering::Relaxed) {
+                sizes.insert(published(d.path()).unwrap().size);
+            }
+            sizes
+        });
+        for size in (40..=1200).step_by(40) {
+            export_size(&log, size, d.path()).unwrap();
+        }
+        done.store(true, Ordering::Relaxed);
+        reader.join().unwrap()
+    });
+    assert!(sizes.len() > 3, "the reader only saw {sizes:?}");
 }

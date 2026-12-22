@@ -24,6 +24,11 @@ pub(crate) fn lock_dir(dir: &Path) -> Result<File> {
     }
 }
 
+/// Adds the path to an I/O error, for use with `map_err`.
+pub(crate) fn at(path: &Path) -> impl Fn(io::Error) -> Error {
+    move |e| io::Error::new(e.kind(), format!("{}: {e}", path.display())).into()
+}
+
 /// Atomically and durably replaces `dir/name`: writes `dir/tmp`, flushes
 /// it, renames it over `name` and flushes the directory.
 pub(crate) fn replace_file(dir: &Path, name: &str, tmp: &str, contents: &[u8]) -> io::Result<()> {

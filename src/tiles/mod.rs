@@ -14,12 +14,15 @@
 //! `x001/x234/067`. The last tile of a level can be *partial*: it holds
 //! fewer than 256 items, and its path ends in `.p/<width>`.
 //!
-//! [`TileReader`] checks a directory in this layout against a checkpoint.
+//! [`export`] writes a log to a directory in this layout, and [`TileReader`]
+//! checks such a directory against a checkpoint.
 
+mod export;
 mod reader;
 
 use std::iter;
 
+pub use export::{Exported, export};
 pub use reader::{TileReader, Verified, read_checkpoint};
 
 use crate::Log;

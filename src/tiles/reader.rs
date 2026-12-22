@@ -10,6 +10,7 @@ use super::{
 };
 use crate::checkpoint::Checkpoint;
 use crate::error::{Error, Result};
+use crate::fs_util::at;
 use crate::hash::{HASH_SIZE, Hash, leaf_hash};
 use crate::proof::InclusionProof;
 use crate::tree::{HashReader, inclusion_path, root_hash, split_stored_hash_index};
@@ -316,9 +317,6 @@ fn read_file(path: &Path, max: usize) -> Result<Option<Vec<u8>>> {
             path.display()
         ))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => {
-            let e = io::Error::new(e.kind(), format!("{}: {e}", path.display()));
-            Err(e.into())
-        }
+        Err(e) => Err(at(path)(e)),
     }
 }
