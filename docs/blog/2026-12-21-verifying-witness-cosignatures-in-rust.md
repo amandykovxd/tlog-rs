@@ -302,7 +302,7 @@ the repo; it only calls `Log::append_batch` and `FileStorage::open`.
 ## Try it
 
 ```console
-$ git clone https://github.com/amandykovxd/tlog-rs
+$ git clone https://github.com/qoima-wallet/tlog-rs
 $ cd tlog-rs
 $ cargo build --release
 $ cd tests/data/witness
@@ -326,6 +326,6 @@ $ ../../../target/release/tlog verify checkpoint --policy keyserver.geomys.org-p
 - It is a learning-scale, single-node log, not a replacement for
   Trillian, Tessera or Sigsum.
 
-The code is at <https://github.com/amandykovxd/tlog-rs>. The cosignature
+The code is at <https://github.com/qoima-wallet/tlog-rs>. The cosignature
 code is in `src/note.rs`, policies are in `src/policy.rs`, and the real
 checkpoints are in `tests/data/witness/`.
