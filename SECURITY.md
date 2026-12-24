@@ -10,7 +10,7 @@ relying on it.
 ## Reporting a vulnerability
 
 Please report suspected vulnerabilities privately through GitHub's
-[private vulnerability reporting](https://github.com/amandykovxd/tlog-rs/security/advisories/new)
+[private vulnerability reporting](https://github.com/qoima-wallet/tlog-rs/security/advisories/new)
 rather than in a public issue.
 
 Useful reports include: proofs or signed notes that verify when they

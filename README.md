@@ -1,6 +1,6 @@
 # tlog-rs
 
-[![CI](https://github.com/amandykovxd/tlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/amandykovxd/tlog-rs/actions/workflows/ci.yml)
+[![CI](https://github.com/qoima-wallet/tlog-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/qoima-wallet/tlog-rs/actions/workflows/ci.yml)
 
 A small, single-node **transparency log** in Rust: an append-only Merkle
 tree with RFC 6962 hashing, inclusion and consistency proofs,
